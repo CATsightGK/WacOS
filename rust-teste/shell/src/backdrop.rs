@@ -13,6 +13,7 @@ use comum::windows::core::*;
 use comum::windows::Foundation::Numerics::*;
 use comum::windows::Foundation::{IPropertyValue, PropertyValue, TimeSpan};
 use comum::windows::Graphics::Effects::*;
+use comum::windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
 use comum::windows::System::DispatcherQueueController;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct2D::Common::*;
@@ -60,6 +61,8 @@ impl Default for Style {
 pub struct Piece {
     pub r: RectF,
     pub radius: f32,
+    /// Opt-in continuous corners. Existing clients retain circular rounded corners.
+    pub continuous: bool,
     pub goo: bool,
     pub cap: RectF,
     pub cap_r: f32,
@@ -68,6 +71,47 @@ pub struct Piece {
     /// opacidade mínima da tinta, acima do ajuste de transparência (alertas e painéis de diálogo: no Mac o material
     /// deles apaga o que está atrás; com a transparência no mínimo eles ficavam quase invisíveis). 0 = só o ajuste
     pub piso: f32,
+}
+
+/// One path definition is shared by Composition, the captured backdrop and photo rendering.
+pub(crate) unsafe fn shaped_geometry(f: &ID2D1Factory, r: RectF, radius: f32, continuous: bool) -> Result<ID2D1Geometry> {
+    if continuous {
+        crate::vidro::squircle(f, r, radius).map(Into::into).ok_or(Error::from(E_FAIL))
+    } else {
+        f.CreateRoundedRectangleGeometry(&comum::rr(r, radius, radius)).map(Into::into)
+    }
+}
+
+#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
+struct ContinuousSource {
+    geometry: ID2D1Geometry,
+    r: RectF,
+    radius: f32,
+}
+impl IGeometrySource2D_Impl for ContinuousSource_Impl {}
+impl IGeometrySource2DInterop_Impl for ContinuousSource_Impl {
+    fn GetGeometry(&self) -> Result<ID2D1Geometry> { Ok(self.geometry.clone()) }
+    fn TryGetGeometryUsingFactory(&self, factory: Option<&ID2D1Factory>) -> Result<ID2D1Geometry> {
+        let factory = factory.ok_or(Error::from(E_POINTER))?;
+        unsafe { shaped_geometry(factory, self.r, self.radius, true) }
+    }
+}
+
+/// Coordinates are local to the clipped visual, in pixels like Piece::r.
+pub(crate) fn shaped_clip(comp: &Compositor, w: f32, h: f32, radius: f32, continuous: bool) -> Result<CompositionGeometricClip> {
+    if continuous {
+        let r = rf(0.0, 0.0, w, h);
+        let geometry = unsafe { shaped_geometry(ui::d2d(), r, radius, true)? };
+        let source: IGeometrySource2D = ContinuousSource { geometry, r, radius }.into();
+        let path = CompositionPath::Create(&source)?;
+        let geo = comp.CreatePathGeometryWithPath(&path)?;
+        comp.CreateGeometricClipWithGeometry(&geo)
+    } else {
+        let geo = comp.CreateRoundedRectangleGeometry()?;
+        geo.SetSize(v2(w, h))?;
+        geo.SetCornerRadius(v2(radius, radius))?;
+        comp.CreateGeometricClipWithGeometry(&geo)
+    }
 }
 static STYLE: Global<Style> = Global::new(Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false });
 /// a opacidade da tinta dos menus de contexto conforme Ajustes > Transparência e Efeitos (backdrop.cpp, mg.alpha)
@@ -97,6 +141,64 @@ pub fn liquid() -> bool {
 /// vidro real ativo (captura das janelas + refração: backdrop_rg.rs)
 pub fn real() -> bool {
     STYLE.get().real && rg::active()
+}
+/// Cheap cache key; avoids a GPU readback when only the launcher caret changed.
+pub fn lumen_generation() -> u64 {
+    rg::lumen_generation()
+}
+/// UI-thread snapshot of the clean scene behind Lumen, never a capture of the
+/// launcher itself. Returns composition generation, clamped screen rect and RGBA.
+pub fn lumen_scene(rect: RECT) -> Option<(u64, RECT, Vec<u8>)> {
+    rg::lumen_scene(rect)
+}
+pub fn lumen_gpu_scene() -> Option<(u64, RECT, comum::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D)> {
+    rg::lumen_gpu_scene()
+}
+pub fn lumen_live(window:HWND,message:u32,area:Option<RECT>) {rg::lumen_live(window,message,area);}
+pub fn lumen_prepare_region(area:RECT)->bool {rg::lumen_prepare_region(area)}
+/// UI-thread opt-in for a launcher that paints its own complete optical material.
+/// Save each stock visual's real opacity, including pre-existing zeroes, and
+/// restore it when leaving Lumen. Content and root animation are never changed.
+pub fn lumen_content_only(h: HWND, active: bool) {
+    if let Some(e)=entry(h) {e.optical_only=active;if !active {e.rg_gen=0;}}
+    type Saved = HashMap<isize, (ContainerVisual, Vec<(Visual, f32)>)>;
+    thread_local! {
+        static SAVED: std::cell::RefCell<Saved> = std::cell::RefCell::new(HashMap::new());
+    }
+    let key = h.0 as isize;
+    let current = entry(h).map(|e| {
+        let mut visuals = Vec::<Visual>::new();
+        for visual in [e.blur.cast::<Visual>().ok(), e.tint.cast::<Visual>().ok(),
+            e.sheen.as_ref().and_then(|v| v.cast::<Visual>().ok()),
+            e.rim.as_ref().and_then(|v| v.cast::<Visual>().ok())].into_iter().flatten() {
+            visuals.push(visual);
+        }
+        visuals.extend(e.pecas_fosco.iter().filter_map(|v| v.cast::<Visual>().ok()));
+        (e.root.clone(), visuals)
+    });
+    SAVED.with(|state| {
+        let mut saved = state.borrow_mut();
+        // Drop detached/recreated trees instead of retaining their COM resources
+        // or restoring values into a different entry that reused the same HWND.
+        saved.retain(|key, (root, _)| st().entries.get(key).is_some_and(|e| &e.root == root));
+        let Some((root, visuals)) = current else { return };
+        if !active {
+            if let Some((_, values)) = saved.remove(&key) {
+                for (visual, opacity) in values { let _ = visual.SetOpacity(opacity); }
+            }
+            return;
+        }
+        let (_, values) = saved.entry(key).or_insert_with(|| (root, Vec::new()));
+        values.retain(|(visual, _)| visuals.iter().any(|v| v == visual));
+        for visual in visuals {
+            if !values.iter().any(|(v, _)| v == &visual) {
+                let Ok(opacity) = visual.Opacity() else { continue };
+                values.push((visual.clone(), opacity));
+            }
+            // Reapply after set_pieces, which may replace or reconfigure visuals.
+            let _ = visual.SetOpacity(0.0);
+        }
+    });
 }
 // ---------------------------------------------------------------------------
 // efeitos do D2D descritos para a Composição (o que o Win2D faria)
@@ -198,6 +300,8 @@ struct Entry {
     last_rect: RECT,
     /// vidro real: a montagem do fundo usada no último desenho (0 = desenhar de novo)
     rg_gen: u64,
+    /// Material próprio no conteúdo: mantém a área de captura, dispensa o vidro oculto.
+    optical_only: bool,
 }
 struct Estado {
     dq: Option<DispatcherQueueController>,
@@ -360,10 +464,7 @@ fn pecas_sem_real(e: &mut Entry, ativo: bool) -> Result<()> {
         let (pw, ph) = (pc.r.right - pc.r.left, pc.r.bottom - pc.r.top);
         v.SetOffset(Vector3 { X: pc.r.left, Y: pc.r.top, Z: 0.0 })?;
         v.SetSize(v2(pw, ph))?;
-        let geo = comp.CreateRoundedRectangleGeometry()?;
-        geo.SetSize(v2(pw, ph))?;
-        geo.SetCornerRadius(v2(pc.radius, pc.radius))?;
-        v.SetClip(&comp.CreateGeometricClipWithGeometry(&geo)?)?;
+        v.SetClip(&shaped_clip(&comp, pw, ph, pc.radius, pc.continuous)?)?;
         if i % 2 == 0 {
             v.SetBrush(&e.blur.Brush()?)?; // o fosco
         } else {
@@ -414,7 +515,7 @@ fn apply(e: &mut Entry) -> Result<()> {
         // uma peça só do tamanho da janela (alertas, progresso): o fosco ganha os cantos e a tinta da peça
         if !e.real && e.pieces.len() == 1 && !e.pieces[0].goo {
             let p = e.pieces[0].clone();
-            if p.r.left <= 1.0 && p.r.top <= 1.0 && p.r.right >= e.w - 1.0 && p.r.bottom >= e.h - 1.0 {
+            if !p.continuous && p.r.left <= 1.0 && p.r.top <= 1.0 && p.r.right >= e.w - 1.0 && p.r.bottom >= e.h - 1.0 {
                 e.geo.SetCornerRadius(v2(p.radius, p.radius))?;
                 let mut pt_ = adjust_tint(e.piece_tint);
                 pt_.a = pt_.a.max(p.piso.min(1.0));
@@ -702,6 +803,7 @@ pub fn attach(h: HWND) -> bool {
             surf_h: 0,
             last_rect: RECT::default(),
             rg_gen: 0,
+            optical_only: false,
         };
         s.entries.insert(h.0 as isize, e);
         if STYLE.get().real && !rg::active() {
@@ -877,7 +979,7 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         && e.pieces.len() == pieces.len()
         && e.piece_tint.r == tint.r
         && e.piece_tint.a == tint.a
-        && e.pieces.iter().zip(pieces).all(|(a, b)| a.r.left == b.r.left && a.r.top == b.r.top && a.r.right == b.r.right && a.r.bottom == b.r.bottom && a.radius == b.radius && a.goo == b.goo && a.broken == b.broken && a.circ.len() == b.circ.len());
+        && e.pieces.iter().zip(pieces).all(|(a, b)| a.r.left == b.r.left && a.r.top == b.r.top && a.r.right == b.r.right && a.r.bottom == b.r.bottom && a.radius == b.radius && a.continuous == b.continuous && a.goo == b.goo && a.broken == b.broken && a.circ.len() == b.circ.len());
     if same {
         if e.real {
             rg::redraw_se_mudou(e); // o Central, o Spotlight e a Ilha chamam a cada quadro da animação
@@ -935,13 +1037,17 @@ pub fn foto_fundo(dc: &ID2D1DeviceContext, papel: &ID2D1Bitmap) {
 }
 /// desenha o vidro de uma peça (coordenadas DIP da janela, com a transformação já posta pelo ui::gpu_begin)
 pub unsafe fn foto_vidro(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor) {
+    foto_vidro_shaped(dc, r, radius, tint, false);
+}
+/// Opt-in photo material with the same outline used by the live backdrop.
+pub unsafe fn foto_vidro_shaped(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor, continuous: bool) {
     let Some(img) = FOTO_FUNDO.get().clone() else {
-        fill_tint(dc, r, radius, tint);
+        fill_tint_shaped(dc, r, radius, tint, continuous);
         return;
     };
     let mut t = Default::default();
     dc.GetTransform(&mut t);
-    if let Ok(g) = ui::d2d().CreateRoundedRectangleGeometry(&comum::rr(r, radius, radius)) {
+    if let Ok(g) = shaped_geometry(ui::d2d(), r, radius, continuous) {
         let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: rf(-1e7, -1e7, 1e7, 1e7), geometricMask: std::mem::ManuallyDrop::new(Some(g.into())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
         dc.PushLayer(&lp, None);
         dc.SetTransform(&mat::ident()); // o fundo está em px da tela da foto
@@ -949,7 +1055,7 @@ pub unsafe fn foto_vidro(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: C
         dc.SetTransform(&t);
         dc.PopLayer();
     }
-    fill_tint(dc, r, radius, tint);
+    fill_tint_shaped(dc, r, radius, tint, continuous);
 }
 /// a foto de um painel com Piece::piso (alertas, Executar, Cores/Fontes): a tinta não desce abaixo da do painel, como
 /// ao vivo
@@ -962,10 +1068,17 @@ thread_local! {
     static PISO_FOTO: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
 }
 unsafe fn fill_tint(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor) {
+    fill_tint_shaped(dc, r, radius, tint, false);
+}
+unsafe fn fill_tint_shaped(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor, continuous: bool) {
     let mut t = adjust_tint(tint);
     t.a = t.a.max(PISO_FOTO.with(|p| p.get()));
     if let Ok(b) = dc.CreateSolidColorBrush(&t, None) {
-        dc.FillRoundedRectangle(&comum::rr(r, radius, radius), &b);
+        if continuous {
+            if let Ok(g) = shaped_geometry(ui::d2d(), r, radius, true) { dc.FillGeometry(&g, &b, None); }
+        } else {
+            dc.FillRoundedRectangle(&comum::rr(r, radius, radius), &b);
+        }
     }
 }
 /// o compositor do vidro (o mesmo das peças da Central e das notificações), criado na primeira vez (nunca na foto)

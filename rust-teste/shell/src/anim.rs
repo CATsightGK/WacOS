@@ -178,6 +178,55 @@ pub fn cc_out(ms: f64) -> Panel {
     let u = (ms / d).min(1.0) as f32;
     Panel { fade: 1.0 - ease(u), scale: if reduce_motion() { 1.0 } else { 1.0 - 0.12 * ease_in_out(u) }, done: ms >= d }
 }
+
+/// Curvas por camada de Search/companions/dock/surface-motion.js.
+#[derive(Clone,Copy,Debug)]
+pub struct ControlEntry {pub ink:f32,pub glass:f32,pub zone:f32,pub sx:f32,pub sy:f32,pub done:bool}
+impl Default for ControlEntry {fn default()->Self{Self{ink:1.0,glass:1.0,zone:1.0,sx:1.0,sy:1.0,done:true}}}
+pub fn control_entry(ms:f64)->ControlEntry {
+    let ms=ms.max(0.0) as f32;
+    if ms>=240.0{return ControlEntry::default();}
+    let t=ms/1000.0;let frequency=250.0f32.sqrt();
+    let response=1.0-(-20.0*t).exp()*((frequency*t).cos()+20.0/frequency*(frequency*t).sin());
+    ControlEntry{ink:((ms-43.2)/(192.0-43.2)).clamp(0.0,1.0),glass:(ms/108.0).min(1.0),zone:(ms/108.0).min(1.0),sx:0.90+0.10*response,sy:0.88+0.12*response,done:false}
+}
+/// Curvas por camada de Search/companions/dock/surface-motion.js.
+/// A saída dissolve o material em 267 ms; não encolhe o painel inteiro.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct ControlExit {pub ink:f32,pub face:f32,pub rim:f32,pub optical:f32,pub coating:f32,pub dissolve:f32,pub zone:f32,pub stretch:f32,pub done:bool}
+impl Default for ControlExit {fn default()->Self{Self{ink:1.0,face:1.0,rim:1.0,optical:1.0,coating:1.0,dissolve:0.0,zone:1.0,stretch:1.0,done:false}}}
+fn exit_sample(points:&[(f32,f32)],ms:f32)->f32 {
+    for pair in points.windows(2){let(a,x)=pair[0];let(b,y)=pair[1];if ms==b{return y;}if ms<=b{return x+(y-x)*((ms-a)/(b-a)).clamp(0.0,1.0);}}
+    points.last().unwrap().1
+}
+pub fn control_exit(ms:f64)->ControlExit {
+    let t=ms.max(0.0) as f32;
+    let flatten=((t-60.0)/40.0).clamp(0.0,1.0);let optical=1.0-flatten*flatten*(3.0-2.0*flatten);
+    let dissolve=((t-100.0)/100.0).clamp(0.0,1.0);
+    ControlExit{
+        ink:exit_sample(&[(0.0,1.0),(51.0,1.0),(133.0,0.31),(167.0,0.075),(200.0,0.018),(233.0,0.002),(267.0,0.0)],t),
+        face:exit_sample(&[(0.0,1.0),(60.0,1.0),(133.0,0.55),(167.0,0.32),(200.0,0.09),(233.0,0.012),(267.0,0.0)],t),
+        rim:exit_sample(&[(0.0,1.0),(100.0,1.0),(133.0,0.35),(167.0,0.05),(200.0,0.012),(233.0,0.002),(267.0,0.0)],t),
+        optical,coating:exit_sample(&[(0.0,1.0),(60.0,1.0),(100.0,0.7),(133.0,0.2),(167.0,0.05),(200.0,0.0),(267.0,0.0)],t),
+        dissolve:dissolve*dissolve*(3.0-2.0*dissolve),zone:(1.0-t/33.0).max(0.0),stretch:1.0+0.02*(1.0-optical),done:t>=267.0,
+    }
+}
+#[cfg(test)]
+mod control_exit_tests {
+    #[test] fn electron_entry_keeps_diffusion_separate_from_control_spring(){
+        let a=super::control_entry(0.0);assert_eq!((a.ink,a.glass,a.zone),(0.0,0.0,0.0));assert_eq!((a.sx,a.sy),(0.90,0.88));
+        assert_eq!(super::control_entry(43.2).ink,0.0);
+        let b=super::control_entry(108.0);assert_eq!((b.glass,b.zone),(1.0,1.0));assert!(b.ink>0.0&&b.ink<1.0);
+        assert_eq!(super::control_entry(192.0).ink,1.0);
+        let c=super::control_entry(240.0);assert_eq!((c.sx,c.sy,c.ink,c.glass),(1.0,1.0,1.0,1.0));assert!(c.done);
+    }
+    #[test] fn electron_exit_layers_and_tail(){
+        let a=super::control_exit(51.0);assert_eq!(a.ink,1.0);assert_eq!(a.face,1.0);assert_eq!(a.zone,0.0);
+        let b=super::control_exit(100.0);assert_eq!(b.optical,0.0);assert_eq!(b.rim,1.0);assert_eq!(b.stretch,1.02);
+        let c=super::control_exit(167.0);assert_eq!((c.ink,c.face,c.rim),(0.075,0.32,0.05));assert!(!c.done);
+        let d=super::control_exit(267.0);assert_eq!((d.ink,d.face,d.rim,d.coating),(0.0,0.0,0.0,0.0));assert!(d.done);
+    }
+}
 /// a saída partindo de onde a entrada estava (fechar no meio da abertura não pula para opaco antes de sumir)
 pub fn de_onde_estava(saida: Panel, de: Panel) -> Panel {
     Panel { fade: saida.fade * de.fade, scale: saida.scale * de.scale, done: saida.done }

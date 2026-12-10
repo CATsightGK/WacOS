@@ -72,6 +72,12 @@ mod brilho;
 mod cantos;
 mod cantos_tela; // cantos arredondados na tela (Discord), cantos_tela
 mod central;
+mod central_material; // Golden Gate: shared squircle surface, rim and shadow geometry
+mod central_electron_optics;
+mod central_electron_scene;
+mod central_electron_skin;
+mod central_electron_native;
+mod central_electron_gpu;
 mod composicao;
 mod leve;
 mod neve; // a neve da barra de menus e do Dock (neve=1)
@@ -124,6 +130,13 @@ fn instala_panico() {
 fn main() {
     instala_panico();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Local interactive panel test: bypass full-shell startup, input hooks and installation logic.
+    if args.iter().any(|a| a == "--test-control-centre") {
+        if let Some(out)=args.iter().find_map(|a|a.strip_prefix("--test-log=")) {
+            shell::log_abrir(out);
+        }
+        std::process::exit(central::test_interactive(args.iter().any(|a| a == "--test-frosted")));
+    }
     if let Some(r) = ajudante::rodar(&args) {
         std::process::exit(r);
     }

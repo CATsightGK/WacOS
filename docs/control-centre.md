@@ -1,0 +1,39 @@
+# Rust Control Centre
+
+The maintained Control Centre is `rust-teste/shell/src/central.rs`. Device actions,
+input dispatch and saved layouts remain there. Golden Gate appearance is split
+across `central_material.rs` and `central_electron_{skin,optics,scene,native,gpu}.rs`;
+`central_electron_gpu.hlsl` implements the live GPU material. CPU optics remain the
+photo comparison reference. Reduced transparency retains the existing fallback.
+
+Live refraction consumes clean Direct3D textures from `backdrop_rg.rs`. Capture
+sessions set their update interval before starting; composition follows the DWM
+clock and the selected display rate, retaining the existing 30 Hz battery-saving
+limit. Scene filters and group shadows are cached independently of control
+deformation.
+
+`anim.rs::control_entry` animates individual controls while surrounding diffusion
+stays stationary. `control_exit` uses separate ink, face, rim and optical curves
+with a 267 ms tail. The complete sample margin is prepared while hidden; hiding
+also resets compositor-root opacity before restoring the fallback material.
+
+## Verification
+
+Run `cargo test --manifest-path rust-teste/Cargo.toml -p wacos-shell` with the
+filters `central`, `control_exit_tests` and `refraction_tests` for the targeted
+material, animation and frame-rate tests. Compilation and unit tests do not
+establish live compositor or input correctness.
+
+Process-only diagnostic modes (no installation required):
+
+- `--test-control-centre`: isolated interactive panel.
+- `--demo-control-centre`: discoverable panel in the full shell, with normal
+  focus-loss dismissal.
+- Photo mode with `--central-gpu`: offscreen GPU rendering;
+  `--referencia-central` or `--referencia-central-ponte` supplies comparison-only
+  device states. These flags do not change device settings.
+- `WACOS_CC_TRACE=1`: stage timings and frame-clock diagnostics.
+- `WACOS_CC_OPEN_HOLD_MS=<milliseconds>`: hold an opening phase for inspection.
+- `WACOS_CC_GPU_PROBE=<JSON path>`: exercise moving GPU input, cached deformation
+  and transparent dismissal. Inspect errors as well as the resulting image;
+  photo rendering can fall back when GPU rendering fails.

@@ -102,13 +102,22 @@ fn main() {
     for l in LINGUAS {
         let p = raiz.join(format!("idioma_{l}.inc"));
         println!("cargo:rerun-if-changed={}", p.display());
-        let t = std::fs::read_to_string(&p).unwrap();
+        // O árabe só tem dicionário na edição Rust. Os demais idiomas ainda
+        // exigem a base do C++; não esconder um arquivo ausente/corrompido.
+        let pasta = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("idioma");
+        let t = match std::fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) if l == "ar" && e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::read_to_string(pasta.join("idioma_ar.inc"))
+                    .expect("dicionário árabe da edição Rust")
+            }
+            Err(e) => panic!("não foi possível ler {}: {e}", p.display()),
+        };
         let t = t.trim_start_matches('\u{feff}');
         let mut v = pares(t);
         // complemento: traduções que entraram no main do C++ depois do ponto do porte (rust-teste/comum/idioma)
         // e os arquivos de cada assunto (ajustes-windows_<l>.inc: o Configurações do Windows no Ajustes), à parte para
         // várias sessões não mexerem no mesmo arquivo
-        let pasta = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("idioma");
         // instalador_<l>.inc: os textos do WacOSSetup, com a chave "pt|en" (lida pelo tr_pick)
         for extra in [pasta.join(format!("idioma_{l}.inc")), pasta.join(format!("ajustes-windows_{l}.inc")), pasta.join(format!("instalador_{l}.inc"))] {
             println!("cargo:rerun-if-changed={}", extra.display());

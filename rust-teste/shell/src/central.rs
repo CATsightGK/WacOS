@@ -63,6 +63,9 @@ const WM_CC_FRAME: u32 = WM_APP + 70;
 const WM_CC_UPDATE: u32 = WM_APP + 71;
 const WM_VEIL_CLICK: u32 = WM_APP + 72;
 const T_POLL: usize = 1;
+// Desktop inspection can move focus back to the test runner between interactions.
+// Only the standalone test keeps its panel open; Escape and veil clicks still close it.
+static INTERACTIVE_TEST: AtomicBool = AtomicBool::new(false);
 // Tahoe (guia macOS26-Theme-Reference, seção 40): 4 colunas de 64 com 12 entre elas
 const T_W: f32 = 308.0;
 const T_M: f32 = 8.0;
@@ -249,6 +252,11 @@ struct C {
     tf_tile: Option<IDWriteTextFormat>,
     tf_glyph: Option<IDWriteTextFormat>,
     art: Option<ID2D1Bitmap>,
+    /// Reused by all modules in one paint; discarded before using the next render context.
+    sheen: Option<ID2D1LinearGradientBrush>,
+    material: crate::central_material::Renderer,
+    electron: crate::central_electron_native::Native,
+    electron_surfaces: Vec<crate::central_electron_optics::Surface>,
     hits: Vec<Hit>,
     drag: Option<HitId>,
     drag_track: RectF,
@@ -298,6 +306,10 @@ fn c() -> &'static mut C {
         tf_tile: None,
         tf_glyph: None,
         art: None,
+        sheen: None,
+        material: crate::central_material::Renderer::default(),
+        electron: crate::central_electron_native::Native::default(),
+        electron_surfaces: Vec::new(),
         hits: Vec::new(),
         drag: None,
         drag_track: rf(0.0, 0.0, 0.0, 0.0),
@@ -344,6 +356,7 @@ fn inside(r: &RectF, p: Ponto) -> bool {
 fn step_knobs() -> bool {
     let st = c();
     let now = anim::now();
+
     let dt = (now - st.k_frame).clamp(1.0, 50.0) as f32;
     st.k_frame = now;
     let mut moving = false;
@@ -457,7 +470,7 @@ fn panel_w() -> f32 {
 fn panel_h() -> f32 {
     if tahoe() {
         let (_, h) = layout_cc();
-        let base = h + if c().editing { EDIT_ROWS as f32 * (T_CAP + T_G) } else { 0.0 } + T_G + T_EDIT + T_M;
+        let base = h + if c().editing { EDIT_ROWS as f32 * (T_CAP + T_G) } else { 0.0 } + if liquid::golden() {16.0} else {T_G} + T_EDIT + T_M;
         return if c().detail.is_some() { base.max(T_M + detail_h() + T_M) } else { base };
     }
     M + CONN_H + G + BLOCK + G + BLOCK + G + BLOCK + G + EDIT + M
@@ -1424,6 +1437,10 @@ unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, s: &str, r: R
     dc.DrawText(&w(s), tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
 }
 pub(crate) unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, fb: u16, r: RectF, cl: Cor) {
+    // O skin Golden Gate usa as mesmas silhuetas do porte Electron; ações e hits ficam aqui.
+    if liquid::golden() && crate::central_electron_skin::draw_icon(dc, name, r, cl) {
+        return;
+    }
     br.SetColor(&cl);
     // Bluetooth e Calculadora: desenhados aqui com a altura e o peso dos símbolos SF (issue #8)
     if name == "proprio.bluetooth" || name == "proprio.calculadora" {
@@ -1532,6 +1549,37 @@ unsafe fn trimming(f: &IDWriteTextFormat) {
     let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
     let dots = ui::dw().CreateEllipsisTrimmingSign(f).ok();
     let _ = f.SetTrimming(&t, dots.as_ref());
+}
+/// A restrained vertical sheen gives Golden Gate modules depth without changing their silhouette.
+/// Keep it separate from the backdrop: that still owns blur, transparency and reduced-effects fallbacks.
+unsafe fn module_sheen(dc: &ID2D1DeviceContext, r: RectF, rad: f32, dark: bool) {
+    if !liquid::golden() { return; }
+    if c().sheen.is_none() {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: col(1.0, 1.0, 1.0, if dark { 0.065 } else { 0.14 }) },
+            D2D1_GRADIENT_STOP { position: 0.48, color: col(1.0, 1.0, 1.0, 0.015) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: col(0.0, 0.0, 0.0, if dark { 0.045 } else { 0.025 }) },
+        ];
+        let Ok(gs) = rt_of(dc).CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+        let Ok(gradient) = dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: pt(r.left, r.top), endPoint: pt(r.left, r.bottom),
+        }, None, &gs) else { return };
+        c().sheen = Some(gradient);
+    }
+    if let Some(gradient) = c().sheen.as_ref() {
+        gradient.SetStartPoint(pt(r.left, r.top));
+        gradient.SetEndPoint(pt(r.left, r.bottom));
+        dc.FillRoundedRectangle(&comum::rr(r, rad, rad), gradient);
+    }
+}
+/// Row feedback uses the existing pointer position and the exact action bounds; no input behavior changes.
+unsafe fn row_feedback(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, selected: bool) {
+    if !liquid::golden() { return; }
+    let hovered = inside(&r, c().hover);
+    if selected || hovered {
+        br.SetColor(&col(1.0, 1.0, 1.0, if hovered { 0.14 } else { 0.07 }));
+        dc.FillRoundedRectangle(&comum::rr(r, 8.0, 8.0), br);
+    }
 }
 unsafe fn tile(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal, r: RectF) {
     let rt = rt_of(dc);
@@ -1647,7 +1695,14 @@ fn motion() -> anim::Panel {
     }
     let now = anim::now();
     // fechar no meio da abertura sai de onde estava, sem voltar a opaco
-    if tahoe() {
+    if liquid::golden() && c().closing && !anim::reduce_motion() {
+        let phase=anim::control_exit(now-c().close_at);
+        let start=anim::control_entry(c().close_at-c().open_at);
+        anim::Panel{fade:phase.ink*start.ink,scale:1.0,done:phase.done}
+    } else if liquid::golden() && c().open && !anim::reduce_motion() {
+        let entry=anim::control_entry(opening_elapsed());
+        anim::Panel{fade:entry.ink,scale:1.0,done:entry.done}
+    } else if tahoe() {
         anim::painel_cc(c().open, c().open_at, c().close_at, now)
     } else {
         anim::painel(c().open, c().open_at, c().close_at, now)
@@ -1926,7 +1981,12 @@ fn place() {
             y = mi.rcMonitor.top.max(mi.rcMonitor.bottom - baixo - hpx - (6.0 * k).round() as i32);
         }
         let _ = SetWindowPos(cs.wnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
-        let _ = SetWindowPos(cs.back, cs.wnd, x, y, wpx, hpx, SWP_NOACTIVATE | if liquid::leopard() { SET_WINDOW_POS_FLAGS(0) } else { SWP_SHOWWINDOW });
+        if !liquid::golden() || !cs.electron.active() {
+            // Na abertura, prepara o conteúdo ainda escondido. Mostrar a árvore
+            // restaurada aqui expunha o vidro antigo por um quadro.
+            let show=if !liquid::leopard() && IsWindowVisible(cs.wnd).as_bool(){SWP_SHOWWINDOW}else{SET_WINDOW_POS_FLAGS(0)};
+            let _ = SetWindowPos(cs.back, cs.wnd, x, y, wpx, hpx, SWP_NOACTIVATE | show);
+        }
         if tahoe() && shell::setting("central_veu", "0") == "1" {
             veil_opacity(0.0);
             veil_show(RECT { left: x, top: y, right: x + wpx, bottom: y + hpx }, cs.back);
@@ -1935,9 +1995,9 @@ fn place() {
         }
     }
     if cs.glass {
-        if tahoe() {
+        if tahoe() && !(liquid::golden() && cs.electron.active()) {
             backdrop::set(cs.back, 0.0, 0.0, 0.0, colors().tint);
-        } else {
+        } else if !tahoe() {
             backdrop::set(cs.back, wpx as f32, hpx as f32, panel_r() * k, colors().tint);
         }
     }
@@ -2271,7 +2331,89 @@ fn press_grow() -> f32 {
         0.0
     }
 }
+/// Diagnóstico opt-in para inspecionar uma fase sem depender da captura coincidir com ela.
+fn opening_elapsed()->f64 {
+    static HOLD:std::sync::OnceLock<Option<f64>>=std::sync::OnceLock::new();
+    HOLD.get_or_init(||std::env::var("WACOS_CC_OPEN_HOLD_MS").ok()?.parse::<f64>().ok().filter(|v|v.is_finite())).unwrap_or_else(||anim::now()-c().open_at)
+}
+fn material_motion()->anim::ControlExit {
+    let cs=c();
+    if !liquid::golden() || anim::reduce_motion() || cs.foto.is_some(){return anim::ControlExit::default();}
+    if cs.closing {
+        let mut phase=anim::control_exit(anim::now()-cs.close_at);
+        let start=anim::control_entry(cs.close_at-cs.open_at);
+        phase.face*=start.glass;phase.rim*=start.glass;phase.ink*=start.ink;phase
+    } else if cs.open {
+        let entry=anim::control_entry(opening_elapsed());
+        anim::ControlExit{face:entry.glass,rim:entry.glass,ink:entry.ink,zone:entry.zone,..Default::default()}
+    } else {anim::ControlExit::default()}
+}
+fn control_deformation(r:RectF)->(f32,f32,f32) {
+    let cs=c();
+    if !liquid::golden() || anim::reduce_motion() || cs.foto.is_some(){return (1.0,1.0,(r.top+r.bottom)*0.5);}
+    if cs.closing {let start=anim::control_entry(cs.close_at-cs.open_at);(start.sx,start.sy*material_motion().stretch,r.bottom)}
+    else {let entry=anim::control_entry(opening_elapsed());(entry.sx,entry.sy,(r.top+r.bottom)*0.5)}
+}
+fn control_transform(r:RectF)->Matrix3x2 {let(sx,sy,cy)=control_deformation(r);comum::mat::scale(sx,sy,(r.left+r.right)*0.5,cy)}
+fn motion_rect(r:RectF)->RectF {
+    let(sx,sy,cy)=control_deformation(r);let cx=(r.left+r.right)*0.5;
+    rf(cx+(r.left-cx)*sx,cy+(r.top-cy)*sy,cx+(r.right-cx)*sx,cy+(r.bottom-cy)*sy)
+}
+/// Geometria do skin, independente dos dispositivos e da ordem dos hits.
+fn detail_animation() -> (RectF, f32) {
+    let cs=c();
+    let still=anim::reduce_motion() || cs.foto.is_some();
+    let elapsed=((anim::now()-cs.detail_at)/1000.0) as f32;
+    let e=if still {1.0} else {anim::spring(elapsed,0.22,0.92).min(1.0)};
+    let ev=if still {1.0} else {anim::spring(elapsed,0.07,0.95).min(1.0)};
+    let full=rf(T_M,T_M,T_W-T_M,T_M+detail_h());
+    let f=cs.detail_from;
+    (rf(f.left+(full.left-f.left)*e,f.top+(full.top-f.top)*ev,
+        f.right+(full.right-f.right)*e,f.bottom+(full.bottom-f.bottom)*ev),e)
+}
+fn golden_surfaces() -> Vec<crate::central_electron_optics::Surface> {
+    use crate::central_electron_optics::{Kind, Surface};
+    let cs=c();
+    if cs.detail.is_some() {
+        let (r,_)=detail_animation();
+        let r=motion_rect(r);
+        return vec![Surface{x:r.left,y:r.top,w:r.right-r.left,h:r.bottom-r.top,kind:Kind::Wide}];
+    }
+    let (slots,body_h)=layout_cc();
+    let st=snapshot();
+    let mut surfaces=slots.iter().filter_map(|sl| {
+        // O disco ativo é branco e opaco; não recebe um segundo aro de vidro.
+        let solid=sl.c.w==1 && match sl.c.id {
+            "wifi_p"=>st.radio[0]==1,
+            "bluetooth_p"=>st.radio[1]==1,
+            "airdrop_p"=>st.airdrop>0,
+            "foco_p"=>st.focus,
+            "organizador"=>palco::on(),
+            "escuro"=>ui::dark(),
+            _=>false,
+        };
+        if solid {return None;}
+        let mut r=sl.r;
+        if cs.drag_active && sl.c.id==cs.drag_id {
+            let (hw,hh)=((r.right-r.left)*0.5,(r.bottom-r.top)*0.5);
+            r=rf(cs.drag_pt.x-hw,cs.drag_pt.y-hh,cs.drag_pt.x+hw,cs.drag_pt.y+hh);
+        }
+        let grow=press_grow();
+        if grow>0.001 && r.left==cs.pressed_r.left && r.top==cs.pressed_r.top {
+            let (gx,gy)=((r.right-r.left)*0.03*grow,(r.bottom-r.top)*0.03*grow);
+            r=rf(r.left-gx,r.top-gy,r.right+gx,r.bottom+gy);
+        }
+        let r=motion_rect(r);
+        Some(Surface{x:r.left,y:r.top,w:r.right-r.left,h:r.bottom-r.top,
+            kind:if sl.c.id=="tocando" {Kind::Media} else if sl.c.w==1 {Kind::Round} else if sl.c.w==4 {Kind::Wide} else {Kind::Pill}})
+    }).collect::<Vec<_>>();
+    let y=body_h+16.0+if cs.editing {EDIT_ROWS as f32*(T_CAP+T_G)} else {0.0};
+    let r=motion_rect(rf(T_W*0.5-47.0,y,T_W*0.5+47.0,y+T_EDIT));
+    surfaces.push(Surface{x:r.left,y:r.top,w:r.right-r.left,h:r.bottom-r.top,kind:Kind::Pill});
+    surfaces
+}
 fn paint_tahoe() {
+    let _trace=crate::central_electron_gpu::Trace::new("quadro");
     let cs = c();
     let k = sc();
     let (w_, h_) = (T_W, panel_h());
@@ -2279,28 +2421,52 @@ fn paint_tahoe() {
     if let Some(fp) = cs.foto {
         cs.s.foto_pos = fp;
     }
-    let Some(dc) = ui::gpu_begin(&mut cs.s, wpx, hpx, k) else { return };
     let mo = motion();
     let mut pieces: Vec<backdrop::Piece> = Vec::new();
+    let mut optical=false;
+    if liquid::golden() && !backdrop::current().reduce {
+        let surfaces=golden_surfaces();
+        let group=crate::central_electron_scene::Rect{x:T_M,y:T_M,width:T_W-2.0*T_M,height:h_-2.0*T_M};
+        let amount=backdrop::current().tint_k;
+        if cs.foto.is_none() && cs.glass && (cs.open || cs.closing) {
+            cs.electron.set_motion(material_motion());
+            optical=cs.electron.paint(cs.back,cs.wnd,WM_CC_UPDATE,wpx,hpx,k,&surfaces,group,0.0,ui::dark(),amount);
+        }
+        cs.electron_surfaces=surfaces;
+    } else if cs.electron.active() { cs.electron.clear(cs.back); }
+    // O material inclui a margem de difusão, numa superfície sem recorte no painel.
+    let Some(dc) = ui::gpu_begin(&mut cs.s, wpx, hpx, k) else { return };
+    if let Some(origin)=cs.foto.filter(|_|liquid::golden() && !backdrop::current().reduce) {
+        let group=crate::central_electron_scene::Rect{x:T_M,y:T_M,width:T_W-2.0*T_M,height:h_-2.0*T_M};
+        optical=crate::central_electron_native::photo(&dc,origin,k,&cs.electron_surfaces,group,ui::dark(),backdrop::current().tint_k);
+    }
     unsafe {
-        paint_tahoe_on(&dc, k, w_, mo.fade, &mut pieces);
+        paint_tahoe_on(&dc, k, w_, mo.fade, &mut pieces, optical);
     }
     ui::gpu_end(&mut cs.s);
+    if INTERACTIVE_TEST.load(Ordering::Relaxed) {
+        static FRAMES: AtomicU32=AtomicU32::new(0);
+        let frame=FRAMES.fetch_add(1,Ordering::Relaxed);
+        if frame<3 || frame==20 || frame==100 {
+            log!("central teste: quadro={frame} hits={} fade={} escala={} material={optical}",cs.hits.len(),mo.fade,mo.scale);
+        }
+    }
     if cs.foto.is_some() {
         return;
     }
     let real = backdrop::real();
-    tglass_end(mo.fade, !real);
+    tglass_end(mo.fade, !real && !liquid::golden());
     veil_opacity(mo.fade);
     let (cx, cy) = (wpx as f32 * 0.80, 0.0);
     ui::gpu_scale(&cs.s, mo.scale, cx, cy);
     if cs.glass {
-        if real {
+        if !optical && (real || liquid::golden()) {
             backdrop::set_pieces(cs.back, wpx as f32, hpx as f32, &pieces, tahoe_tint(), 4.5);
-        } else {
+        } else if !optical {
             backdrop::set(cs.back, 0.0, 0.0, 0.0, colors().tint);
         }
-        backdrop::fade(cs.back, mo.fade, mo.scale, cx, cy);
+        if optical {cs.electron.fade(cs.back,if liquid::golden() && !anim::reduce_motion(){1.0}else{mo.fade},mo.scale,cx,cy);}
+        else {backdrop::fade(cs.back, mo.fade, mo.scale, cx, cy);}
     }
 }
 /// vidro "clear" da Central do macOS 26, medido na tela (seções 52 e 60): 31 % de um cinza 0,29 por cima do desfoque
@@ -2312,7 +2478,9 @@ fn tahoe_tint() -> Cor {
     }
 }
 #[allow(clippy::too_many_lines)]
-unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pieces: &mut Vec<backdrop::Piece>) {
+unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pieces: &mut Vec<backdrop::Piece>, optical: bool) {
+    // A paint may use a recreated device or the offscreen photo context. Never reuse a device brush across paints.
+    c().sheen = None;
     let cs = c();
     let st = snapshot();
     refresh_art(dc, &st);
@@ -2321,10 +2489,10 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
     push_opacity(dc, fade, None);
     cs.hits.clear();
     tglass_begin();
-    let white = col(1.0, 1.0, 1.0, 0.96);
-    let white2 = col(1.0, 1.0, 1.0, 0.72);
+    let white = col(1.0, 1.0, 1.0, if liquid::golden() {1.0} else {0.96});
+    let white2 = col(1.0, 1.0, 1.0, if liquid::golden() {0.87} else {0.72});
     let tint = tahoe_tint();
-    let blue = col(0.04, 0.52, 1.0, 1.0);
+    let blue = if liquid::golden() {col(0.0,122.0/255.0,1.0,1.0)} else {col(0.04, 0.52, 1.0, 1.0)};
     let real = backdrop::real();
     let grow = press_grow();
     let em_foto = cs.foto.is_some();
@@ -2343,18 +2511,30 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             r = rf(r.left - gx, r.top - gy, r.right + gx, r.bottom + gy);
             rad += gx.min(gy);
         }
+        // O material nativo já foi composto sob o conteúdo. Os hits continuam sendo produzidos abaixo.
+        if optical { return; }
+        let continuous = liquid::golden() && rad < (r.right - r.left).min(r.bottom - r.top) * 0.5 - 0.5;
+        if liquid::golden() && !cs.glass && !em_foto {
+            // A failed/unavailable compositor must leave usable controls, including when transparency is reduced.
+            if let Ok(outline) = backdrop::shaped_geometry(ui::d2d(), r, rad, continuous) {
+                br.SetColor(&if dark { col(0.16, 0.16, 0.18, 1.0) } else { col(0.94, 0.94, 0.96, 1.0) });
+                dc.FillGeometry(&outline, &br, None);
+            }
+        }
         if em_foto {
-            backdrop::foto_vidro(dc, r, rad, tint);
+            if liquid::golden() {
+                backdrop::foto_vidro_shaped(dc, r, rad, tint, continuous);
+            } else {
+                backdrop::foto_vidro(dc, r, rad, tint);
+            }
         } else {
             let pr = rf(r.left * k, r.top * k, r.right * k, r.bottom * k);
-            if real {
-                pieces.push(backdrop::Piece { r: pr, radius: rad * k, ..Default::default() });
+            if real || liquid::golden() {
+                pieces.push(backdrop::Piece { r: pr, radius: rad * k, continuous, ..Default::default() });
             } else {
                 tglass_rect(pr, rad * k, tint);
             }
         }
-        br.SetColor(&col(1.0, 1.0, 1.0, if dark { 0.03 } else { 0.06 }));
-        dc.FillRoundedRectangle(&comum::rr(r, rad, rad), &br);
         let (lpx, lpy) = if cs.luz.x >= 0.0 { (cs.luz.x, cs.luz.y) } else { (cs.hover.x, cs.hover.y) };
         let (lx, ly) = if hov { (((lpx - r.left) / (r.right - r.left).max(1.0)).clamp(0.0, 1.0), ((lpy - r.top) / (r.bottom - r.top).max(1.0)).clamp(0.0, 1.0)) } else { (-1.0, -1.0) };
         let spec = if hov {
@@ -2366,17 +2546,36 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         } else {
             0.0
         };
-        liquid::rim(&rt, r, rad, dark, 1.0, spec, lx, ly);
+        if liquid::golden() {
+            if !cs.material.draw(dc, r, rad, continuous, dark, hov && !cs.editing, prs, lx, ly, k) {
+                liquid::rim(&rt, r, rad, dark, 1.0, spec, lx, ly);
+            }
+        } else {
+            br.SetColor(&col(1.0, 1.0, 1.0, if dark { 0.03 } else { 0.06 }));
+            dc.FillRoundedRectangle(&comum::rr(r, rad, rad), &br);
+            liquid::rim(&rt, r, rad, dark, 1.0, spec, lx, ly);
+        }
     };
     let circle_btn = |cc: Ponto, r: f32, on: bool, sy: &str, fb: u16, on_color: Cor| {
         if on {
-            br.SetColor(&col(1.0, 1.0, 1.0, 0.98));
+            if liquid::golden() {
+                br.SetColor(&col(0.0, 0.0, 0.0, 0.10));
+                dc.FillEllipse(&ell(pt(cc.x, cc.y + 1.0), r, r), &br);
+            }
+            br.SetColor(&col(1.0, 1.0, 1.0, if liquid::golden() {1.0} else {0.98}));
             dc.FillEllipse(&ell(cc, r, r), &br);
+            if liquid::golden() {
+                br.SetColor(&col(1.0, 1.0, 1.0, 0.65));
+                dc.DrawEllipse(&ell(cc, r - 0.5, r - 0.5), &br, 1.0, None);
+            }
         }
         // tamanho do símbolo (pedido do broco no Discord: "the icons are huge"). Medido nas capturas do macOS 26/27:
         // num botão de 64 o símbolo ocupa ~27 pt (era 0,56 do raio = 36 pt) e no círculo de 36 das cápsulas ~18 pt
         // (era 23,5); a mesma proporção da galeria do Editar Controles (22 pt num círculo de 52)
-        let s = if r > 24.0 { r * 0.42 } else { r * 0.50 };
+        let s = if liquid::golden() && r>24.0 && matches!(sy,"squares.leading.rectangle"|"rectangle.on.rectangle") {15.0}
+            else if r > 24.0 { r * 0.42 }
+            else if liquid::golden() {match sy {"wifi"=>11.2,"moon.fill"=>10.75,_=>12.0}}
+            else { r * 0.50 };
         sym(dc, &br, sy, fb, rf(cc.x - s, cc.y - s, cc.x + s, cc.y + s), if on { on_color } else { white });
     };
     let hit = |id: HitId, r: RectF, arg: i32| c().hits.push(Hit { id, r, arg });
@@ -2405,18 +2604,43 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         piece(r, (r.bottom - r.top) / 2.0, pieces);
         let cc = pt(r.left + T_CAP / 2.0, (r.top + r.bottom) / 2.0);
         // círculo de 36 pt dentro da cápsula de 64 (capturas do macOS 26 e 27: 14 pt de folga em cima e embaixo; era 42)
-        circle_btn(cc, 18.0, on, sy, fb, on_color);
+        // As cápsulas desligadas mantêm seu disco translúcido, inclusive Foco e rádios.
+        if liquid::golden() && !on {
+            br.SetColor(&col(1.0, 1.0, 1.0, 0.20));
+            dc.FillEllipse(&ell(cc, 18.0, 18.0), &br);
+        }
+        let icon=if liquid::golden() && !on {match sy {
+            "proprio.bluetooth"=>"bluetooth.slash",
+            "dot.radiowaves.left.and.right"=>"airdrop.slash",
+            _=>sy,
+        }} else {sy};
+        circle_btn(cc, 18.0, on, icon, fb, on_color);
+        let text_x = if liquid::golden() { r.left + 56.0 } else { cc.x + 28.0 };
+        let caption_ink=if liquid::golden() {col(1.0,1.0,1.0,0.85)} else {white};
         if sub.is_empty() {
-            text(dc, &br, title, rf(cc.x + 28.0, r.top, r.right - 10.0, r.bottom), &tf_bold, white);
+            let font=if liquid::golden() {crate::central_electron_skin::formats().focus} else {tf_bold.clone()};
+            text(dc, &br, title, rf(text_x, r.top, r.right - 10.0, r.bottom), &font, caption_ink);
+        } else if liquid::golden() && btn==HitId::Airdrop && ui::text_width(&tf_small,sub)>54.0 {
+            // A legenda de três linhas fica centralizada na cápsula, sem reduzir a fonte.
+            text(dc,&br,title,rf(text_x,cc.y-21.5,r.right-10.0,cc.y-6.5),&tf_bold,caption_ink);
+            let ws=w(sub);
+            if let Ok(layout)=ui::dw().CreateTextLayout(&ws,&tf_small,54.0,30.0) {
+                let _=layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let _=layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                let _=layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,14.0,11.0);
+                br.SetColor(&white);
+                dc.DrawTextLayout(pt(text_x,cc.y-7.0),&layout,&br,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         } else {
-            text(dc, &br, title, rf(cc.x + 28.0, cc.y - 16.0, r.right - 10.0, cc.y + 1.0), &tf_bold, white);
+            let lift=if liquid::golden() {0.5} else {0.0};
+            text(dc, &br, title, rf(text_x, cc.y - 16.0-lift, r.right - 10.0, cc.y + 1.0-lift), &tf_bold, caption_ink);
             // vibrancy (seção 1.2): o texto secundário escuro é "plus-lighter"
-            if dark {
+            if dark && !liquid::golden() {
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
-                text(dc, &br, sub, rf(cc.x + 28.0, cc.y + 1.0, r.right - 10.0, cc.y + 16.0), &tf_small, col(1.0, 1.0, 1.0, 0.55));
+                text(dc, &br, sub, rf(text_x, cc.y + 1.0, r.right - 10.0, cc.y + 16.0), &tf_small, col(1.0, 1.0, 1.0, 0.55));
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
             } else {
-                text(dc, &br, sub, rf(cc.x + 28.0, cc.y + 1.0, r.right - 10.0, cc.y + 16.0), &tf_small, white2);
+                text(dc, &br, sub, rf(text_x, cc.y + 1.0, r.right - 10.0, cc.y + 16.0), &tf_small, white2);
             }
         }
         hit(btn, rf(cc.x - 22.0, cc.y - 22.0, cc.x + 22.0, cc.y + 22.0), -1);
@@ -2428,34 +2652,55 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         let cr = (r.right - r.left).min(r.bottom - r.top) / 2.0;
         let cc = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
         piece(rf(cc.x - cr, cc.y - cr, cc.x + cr, cc.y + cr), cr, pieces);
-        circle_btn(cc, if on { cr - 1.0 } else { cr }, on, sy, fb, on_color);
+        let disk_radius=if on && !liquid::golden() {cr-1.0} else {cr};
+        let ink=if liquid::golden() && sy=="circle.lefthalf.filled" && on {col(0.0,0.0,0.0,1.0)} else {on_color};
+        let glyph=if liquid::golden() && sy=="circle.lefthalf.filled" && on {"circle.lefthalf.filled.active"} else {sy};
+        circle_btn(cc, disk_radius, on, glyph, fb, ink);
         hit(id, rf(cc.x - cr, cc.y - cr, cc.x + cr, cc.y + cr), arg);
     };
     let now_playing = |med: RectF, pieces: &mut Vec<backdrop::Piece>| {
-        piece(med, 30.0, pieces);
-        let art = rf(med.left + 16.0, med.top + 14.0, med.left + 62.0, med.top + 60.0);
+        let golden = liquid::golden();
+        let content = crate::central_electron_skin::media_content(med, st.has_media);
+        piece(med, if golden { 44.0 } else { 30.0 }, pieces);
+        let art = if golden { content.artwork } else { rf(med.left + 16.0, med.top + 14.0, med.left + 62.0, med.top + 60.0) };
         if c().art.is_some() && st.has_media {
-            draw_art(dc, art, 9.0, 46.0);
+            draw_art(dc, art, 9.0, if golden { 40.0 } else { 46.0 });
         } else {
-            br.SetColor(&col(1.0, 1.0, 1.0, 0.16));
-            dc.FillRoundedRectangle(&comum::rr(art, 9.0, 9.0), &br);
+            if golden {
+                crate::central_electron_skin::draw_media_placeholder(dc, &br, art);
+            } else {
+                br.SetColor(&col(1.0, 1.0, 1.0, 0.16));
+                dc.FillRoundedRectangle(&comum::rr(art, 9.0, 9.0), &br);
+            }
         }
         let title = if st.has_media && !st.title.is_empty() { st.title.clone() } else { tr("Nada Tocando") };
-        text(dc, &br, &title, rf(med.left + 16.0, med.top + 66.0, med.right - 12.0, med.top + 84.0), &tf_bold, white);
+        let title_font=if golden && !st.has_media {crate::central_electron_skin::formats().media} else {tf_bold.clone()};
+        text(dc, &br, &title, if golden { content.title } else { rf(med.left + 16.0, med.top + 66.0, med.right - 12.0, med.top + 84.0) }, &title_font, if golden {col(1.0,1.0,1.0,0.90)} else {white});
         if st.has_media {
             text(dc, &br, &st.artist, rf(med.left + 16.0, med.top + 84.0, med.right - 12.0, med.top + 100.0), &tf_small, white2);
         }
-        let (my, mcx) = (med.bottom - 22.0, (med.left + med.right) / 2.0);
-        let ctl = if st.has_media { white } else { white2 };
+        let (my, mcx) = (med.bottom - if golden { 30.0 } else { 22.0 }, (med.left + med.right) / 2.0);
+        let ctl = if st.has_media { white } else if golden {col(1.0,1.0,1.0,0.62)} else { white2 };
+        for button in [
+            rf(mcx - 54.0, my - 18.0, mcx - 20.0, my + 18.0),
+            rf(mcx - 18.0, my - 18.0, mcx + 18.0, my + 18.0),
+            rf(mcx + 20.0, my - 18.0, mcx + 54.0, my + 18.0),
+        ] {
+            row_feedback(dc, &br, button, false);
+        }
         // não há "backward.fill" no pacote de símbolos: caía no glifo da Segoe (|◁ vazado), diferente do ▶▶ cheio ao
         // lado (Discord). O "forward.fill" espelhado, como na Ilha e no widget de música.
         let mut old = Matrix3x2::default();
         dc.GetTransform(&mut old);
-        dc.SetTransform(&comum::util::mat::mul(&comum::util::mat::scale(-1.0, 1.0, mcx - 36.0, my), &old));
-        sym(dc, &br, "forward.fill", 0xE893, rf(mcx - 46.0, my - 7.0, mcx - 26.0, my + 7.0), ctl);
-        dc.SetTransform(&old);
-        sym(dc, &br, if st.playing { "pause.fill" } else { "play.fill" }, 0xE768, rf(mcx - 8.0, my - 9.0, mcx + 8.0, my + 9.0), ctl);
-        sym(dc, &br, "forward.fill", 0xE893, rf(mcx + 26.0, my - 7.0, mcx + 46.0, my + 7.0), ctl);
+        if golden {
+            sym(dc,&br,"backward.fill",0xE892,content.previous,if !st.has_media {col(1.0,1.0,1.0,0.44)} else {ctl});
+        } else {
+            dc.SetTransform(&comum::util::mat::mul(&comum::util::mat::scale(-1.0, 1.0, mcx - 36.0, my), &old));
+            sym(dc, &br, "forward.fill", 0xE893, rf(mcx - 46.0, my - 7.0, mcx - 26.0, my + 7.0),ctl);
+            dc.SetTransform(&old);
+        }
+        sym(dc, &br, if st.playing { "pause.fill" } else { "play.fill" }, 0xE768, if golden {content.play} else {rf(mcx - 8.0, my - 9.0, mcx + 8.0, my + 9.0)}, ctl);
+        sym(dc, &br, "forward.fill", 0xE893, if golden {content.next} else {rf(mcx + 26.0, my - 7.0, mcx + 46.0, my + 7.0)}, if golden && !st.has_media {col(1.0,1.0,1.0,0.44)} else {ctl});
         hit(HitId::Prev, rf(mcx - 54.0, my - 18.0, mcx - 20.0, my + 18.0), -1);
         hit(HitId::Play, rf(mcx - 18.0, my - 18.0, mcx + 18.0, my + 18.0), -1);
         hit(HitId::Next, rf(mcx + 20.0, my - 18.0, mcx + 54.0, my + 18.0), -1);
@@ -2463,6 +2708,10 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
     let draw_track = |tr_: RectF, kx: f32| {
         br.SetColor(&track_color());
         dc.FillRoundedRectangle(&comum::rr(tr_, 2.5, 2.5), &br);
+        if liquid::golden() {
+            br.SetColor(&col(0.0, 0.0, 0.0, 0.12));
+            dc.DrawRoundedRectangle(&comum::rr(tr_, 2.5, 2.5), &br, 0.5, None);
+        }
         br.SetColor(&col(1.0, 1.0, 1.0, 1.0));
         dc.FillRoundedRectangle(&comum::rr(rf(tr_.left, tr_.top, kx.max(tr_.left + 5.0), tr_.bottom), 2.5, 2.5), &br);
     };
@@ -2470,14 +2719,23 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
     #[allow(clippy::too_many_arguments)]
     let bar = |r: RectF, label: &str, head: HitId, track: HitId, v: f32, sl: &str, fl: u16, sr: &str, fr: u16, output: bool, pieces: &mut Vec<backdrop::Piece>| {
         piece(r, 26.0, pieces);
-        text(dc, &br, label, rf(r.left + 16.0, r.top + 8.0, r.right - 16.0, r.top + 28.0), &tf_bold, white);
+        let golden=liquid::golden();
+        let metrics=crate::central_electron_skin::slider_metrics(r,output);
+        let heading=if golden {crate::central_electron_skin::formats().bar} else {tf_bold.clone()};
+        text(dc, &br, label, if golden {metrics.label} else {rf(r.left + 16.0, r.top + 8.0, r.right - 16.0, r.top + 28.0)}, &heading, white);
         hit(head, rf(r.left, r.top, r.right - if output { 50.0 } else { 0.0 }, r.top + 28.0), -1);
-        let (cy, right) = (r.top + 43.0, r.right - if output { 48.0 } else { 16.0 });
-        sym(dc, &br, sl, fl, rf(r.left + 14.0, cy - 6.5, r.left + 27.0, cy + 6.5), white);
-        sym(dc, &br, sr, fr, rf(right - 16.0, cy - 8.0, right, cy + 8.0), white);
-        let tr_ = rf(r.left + 36.0, cy - 2.5, right - 26.0, cy + 2.5);
+        let (cy, right) = (r.top + if golden {42.0} else {43.0}, r.right - if output { 48.0 } else { 16.0 });
+        sym(dc, &br, if golden && !output {"brightness"} else {sl}, fl, if golden {metrics.low_icon} else {rf(r.left + 14.0, cy - 6.5, r.left + 27.0, cy + 6.5)}, white);
+        sym(dc, &br, if golden && !output {"brightnessHigh"} else {sr}, fr, if golden {metrics.high_icon} else {rf(right - 16.0, cy - 8.0, right, cy + 8.0)}, white);
+        let tr_ = if golden {metrics.track} else {rf(r.left + 36.0, cy - 2.5, right - 26.0, cy + 2.5)};
         let kx = tr_.left + KN_W / 2.0 + v.clamp(0.0, 1.0) * (tr_.right - tr_.left - KN_W);
-        draw_track(tr_, kx);
+        if golden {
+            br.SetColor(&col(1.0,1.0,1.0,68.0/255.0));
+            dc.FillRoundedRectangle(&comum::rr(tr_,2.0,2.0),&br);
+            br.SetColor(&white);
+            let end=tr_.left+(tr_.right-tr_.left)*v.clamp(0.0,1.0);
+            if end>tr_.left {dc.FillRoundedRectangle(&comum::rr(rf(tr_.left,tr_.top,end,tr_.bottom),2.0,2.0),&br);}
+        } else {draw_track(tr_, kx);}
         let ki = if track == HitId::Bright { 0 } else { 1 };
         let cs = c();
         // macOS 27: o botão aparece com o ponteiro em cima (fade) e arrastando vira lente (issue #20)
@@ -2521,25 +2779,24 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         }
         hit(track, rf(tr_.left - 2.0, cy - 14.0, tr_.right + 2.0, cy + 14.0), -1);
         if output {
-            let oc = pt(r.right - 26.0, cy);
+            let oc = if golden {pt((metrics.output.left+metrics.output.right)*0.5,cy)} else {pt(r.right - 26.0, cy)};
             br.SetColor(&col(1.0, 1.0, 1.0, 0.20));
-            dc.FillEllipse(&ell(oc, 14.0, 14.0), &br);
-            sym(dc, &br, "airplay.audio", 0xE7F5, rf(oc.x - 8.0, oc.y - 8.0, oc.x + 8.0, oc.y + 8.0), white);
+            let bubble=if golden {13.0} else {14.0};
+            let icon=if golden {7.5} else {8.0};
+            dc.FillEllipse(&ell(oc, bubble, bubble), &br);
+            sym(dc, &br, "airplay.audio", 0xE7F5, rf(oc.x - icon, oc.y - icon, oc.x + icon, oc.y + icon), white);
             hit(HitId::Output, rf(oc.x - 16.0, oc.y - 16.0, oc.x + 16.0, oc.y + 16.0), -1);
         }
     };
     if let Some(det) = cs.detail {
         // o bloco de origem cresce até a largura toda e a altura do conteúdo (mola ~0,25 s, sem quique)
-        let e = if anim::reduce_motion() || em_foto { 1.0 } else { anim::spring(((anim::now() - cs.detail_at) / 1000.0) as f32, 0.22, 0.92).min(1.0) };
+        let (prr,e) = detail_animation();
         let full = rf(T_M, T_M, w_ - T_M, T_M + detail_h());
-        let lerp = |a: f32, b: f32| a + (b - a) * e;
+        let mut original=Matrix3x2::default();dc.GetTransform(&mut original);
+        dc.SetTransform(&comum::mat::mul(&control_transform(full),&original));
         // medido no macOS 26 (guia, "Módulo da Central de Controle expandir"): o bloco ocupa a altura em ~0,05 s e assenta a largura em ~0,25 s. Antes
         // as duas iam juntas na mola lenta e a abertura parecia mole (pedido do broco no Discord: "the animation isn't
         // right"). A altura anda numa mola bem mais curta
-        let ev = if anim::reduce_motion() || em_foto { 1.0 } else { anim::spring(((anim::now() - cs.detail_at) / 1000.0) as f32, 0.07, 0.95).min(1.0) };
-        let lerp_v = |a: f32, b: f32| a + (b - a) * ev;
-        let f0 = cs.detail_from;
-        let prr = rf(lerp(f0.left, full.left), lerp_v(f0.top, full.top), lerp(f0.right, full.right), lerp_v(f0.bottom, full.bottom));
         hit(HitId::DetPanel, prr, -1);
         piece(prr, 26.0, pieces);
         let ca = ((e - 0.35) / 0.65).clamp(0.0, 1.0);
@@ -2549,8 +2806,16 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         let tf_t = TF_T.with(|t| t.clone());
         // as linhas do detalhe (nome, "Ajustes de…", "Nenhuma rede…") à esquerda e no meio da altura, como no Mac:
         // com o formato dos blocos (centrado, em cima) o nome ficava solto no meio (teste ao vivo, 27/11/2026)
-        thread_local!(static TF_ROW: IDWriteTextFormat = ui::fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL));
-        let tf_row = TF_ROW.with(|t| t.clone());
+        thread_local! {
+            static TF_ROW: IDWriteTextFormat = ui::fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL);
+            static TF_ROW_GOLDEN: IDWriteTextFormat = {
+                let f = ui::fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL);
+                // Keep the untrimmed format intact when switching back to Tahoe.
+                unsafe { trimming(&f); }
+                f
+            };
+        }
+        let tf_row = if liquid::golden() { TF_ROW_GOLDEN.with(|t| t.clone()) } else { TF_ROW.with(|t| t.clone()) };
         let titles = ["Wi‑Fi", "Bluetooth", "Foco", "Tela", "Som"];
         text(dc, &br, &tr(titles[det as usize]), rf(l_, full.top + 10.0, r_ - 60.0, full.top + 34.0), &tf_t, white);
         let sw = |on: bool| {
@@ -2571,6 +2836,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         let row = |name: &str, sy: &str, fb: u16, on: bool, on_color: Cor, arg: i32, lock: bool, y: &mut f32| {
             let cy = *y + DET_ROW / 2.0;
             let cc = pt(l_ + 13.0, cy);
+            row_feedback(dc, &br, rf(full.left + 4.0, *y, full.right - 4.0, *y + DET_ROW), on);
             br.SetColor(&if on { on_color } else { col(1.0, 1.0, 1.0, 0.18) });
             dc.FillEllipse(&ell(cc, 13.0, 13.0), &br);
             sym(dc, &br, sy, fb, rf(cc.x - 7.0, cy - 7.0, cc.x + 7.0, cy + 7.0), white);
@@ -2585,6 +2851,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             br.SetColor(&col(1.0, 1.0, 1.0, 0.14));
             dc.FillRectangle(&rf(l_, *y + 5.0, r_, *y + 5.0 + 1.0 / k), &br);
             *y += DET_SEP;
+            row_feedback(dc, &br, rf(full.left + 4.0, *y, full.right - 4.0, *y + DET_LINK), false);
             text(dc, &br, link, rf(l_, *y, r_, *y + DET_LINK), &tf_row, white);
             hit(HitId::DetSet, rf(full.left + 4.0, *y, full.right - 4.0, *y + DET_LINK), -1);
         };
@@ -2683,6 +2950,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             }
         }
         dc.PopLayer();
+        dc.SetTransform(&original);
     } else {
         let (mut slots, body_h) = layout_cc();
         if cs.drag_active {
@@ -2696,6 +2964,8 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 let (hw, hh) = ((r.right - r.left) / 2.0, (r.bottom - r.top) / 2.0);
                 r = rf(cs.drag_pt.x - hw, cs.drag_pt.y - hh, cs.drag_pt.x + hw, cs.drag_pt.y + hh);
             }
+            let mut original=Matrix3x2::default();dc.GetTransform(&mut original);
+            dc.SetTransform(&comum::mat::mul(&control_transform(r),&original));
             match id {
                 "wifi" => capsule(r, HitId::WifiBtn, HitId::Wifi, sl.c.sym, sl.c.fb, "Wi‑Fi", &wifi_sub, st.radio[0] == 1, blue, pieces),
                 "bluetooth" => capsule(r, HitId::BtBtn, HitId::Bt, sl.c.sym, sl.c.fb, "Bluetooth", &bt_sub, st.radio[1] == 1, blue, pieces),
@@ -2716,6 +2986,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 "captura" => circle_c(r, HitId::Shot, sl.c.sym, sl.c.fb, false, blue, -1, pieces),
                 _ => circle_c(r, HitId::Extra, sl.c.sym, sl.c.fb, false, blue, sl.idx as i32, pieces),
             }
+            dc.SetTransform(&original);
         }
         let mut y_end = body_h;
         if cs.editing {
@@ -2748,15 +3019,18 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             }
         }
         // Editar Controles (pílula de 112 × 24); editando: Concluído
-        let y7 = y_end + T_G;
+        let y7 = y_end + if liquid::golden() {16.0} else {T_G};
         let ed_label = tr(if cs.editing { "Concluído" } else { "Editar Controles" });
-        let ew = 112.0;
+        let ew = if liquid::golden() { 94.0 } else { 112.0 };
         let ed = rf(w_ / 2.0 - ew / 2.0, y7, w_ / 2.0 + ew / 2.0, y7 + T_EDIT);
+        let mut edit_original=Matrix3x2::default();dc.GetTransform(&mut edit_original);
+        dc.SetTransform(&comum::mat::mul(&control_transform(ed),&edit_original));
         piece(ed, T_EDIT / 2.0, pieces);
         let _ = tf_tile.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         text(dc, &br, &ed_label, ed, &tf_tile, white);
         let _ = tf_tile.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         hit(HitId::Edit, ed, -1);
+        dc.SetTransform(&edit_original);
     }
     dc.PopLayer();
 }
@@ -2778,10 +3052,11 @@ struct Gal {
     hits: Vec<(i32, i32, RectF)>,
     cats: Vec<&'static str>,
     tf: Option<[IDWriteTextFormat; 5]>,
+    material: crate::central_material::Renderer,
 }
 static GAL: Global<Option<Gal>> = Global::new(None);
 fn gal() -> &'static mut Gal {
-    GAL.get().get_or_insert_with(|| Gal { w: HWND::default(), back: HWND::default(), press_item: -1, press_pt: pt(0.0, 0.0), dragging: false, s: ui::GpuSurface::default(), glass: false, open: false, cat: String::new(), query: String::new(), scroll: 0.0, scroll_m: anim::MomentumScroll::new(), content_h: 0.0, hits: Vec::new(), cats: Vec::new(), tf: None })
+    GAL.get().get_or_insert_with(|| Gal { w: HWND::default(), back: HWND::default(), press_item: -1, press_pt: pt(0.0, 0.0), dragging: false, s: ui::GpuSurface::default(), glass: false, open: false, cat: String::new(), query: String::new(), scroll: 0.0, scroll_m: anim::MomentumScroll::new(), content_h: 0.0, hits: Vec::new(), cats: Vec::new(), tf: None, material: crate::central_material::Renderer::default() })
 }
 const GW: f32 = 600.0;
 const GH: f32 = 520.0;
@@ -2820,7 +3095,14 @@ fn gal_paint() {
         } else {
             col(0.97, 0.97, 0.98, 0.80)
         });
-        dc.FillRoundedRectangle(&comum::rr(rf(0.0, 0.0, GW, GH), 24.0, 24.0), &br);
+        if liquid::golden() {
+            if let Some(outline) = vidro::squircle(&ui::d2d(), rf(0.0, 0.0, GW, GH), 24.0) {
+                dc.FillGeometry(&outline, &br, None);
+            }
+            g.material.draw(&dc, rf(0.0, 0.0, GW, GH), 24.0, true, dark, false, false, -1.0, -1.0, k);
+        } else {
+            dc.FillRoundedRectangle(&comum::rr(rf(0.0, 0.0, GW, GH), 24.0, 24.0), &br);
+        }
         br.SetColor(&if dark { col(0.0, 0.0, 0.0, 0.14) } else { col(1.0, 1.0, 1.0, 0.30) });
         dc.FillRoundedRectangle(&comum::rr(rf(8.0, 8.0, SW_, GH - 8.0), 16.0, 16.0), &br);
         g.hits.clear();
@@ -2865,7 +3147,13 @@ fn gal_paint() {
                 let (cx, cy) = (x0 + (kk % 4) as f32 * cw + cw / 2.0, y + 30.0);
                 let inn = ids.iter().any(|x| x == ct.id);
                 let shape = if ct.w >= 2 { rf(cx - 46.0, cy - 22.0, cx + 46.0, cy + 22.0) } else { rf(cx - 26.0, cy - 26.0, cx + 26.0, cy + 26.0) };
-                liquid::tile(&rt, shape, (shape.bottom - shape.top) / 2.0, dark, 1.3);
+                if liquid::golden() {
+                    br.SetColor(&col(1.0, 1.0, 1.0, if dark { 0.13 } else { 0.35 }));
+                    dc.FillRoundedRectangle(&comum::rr(shape, (shape.bottom - shape.top) / 2.0, (shape.bottom - shape.top) / 2.0), &br);
+                    g.material.draw(&dc, shape, (shape.bottom - shape.top) / 2.0, false, dark, false, false, -1.0, -1.0, k);
+                } else {
+                    liquid::tile(&rt, shape, (shape.bottom - shape.top) / 2.0, dark, 1.3);
+                }
                 let sb = if ct.w >= 2 { rf(shape.left + 12.0, cy - 9.0, shape.left + 30.0, cy + 9.0) } else { rf(cx - 11.0, cy - 11.0, cx + 11.0, cy + 11.0) };
                 sym(&dc, &br, ct.sym, ct.fb, sb, tx);
                 if ct.w >= 2 {
@@ -2894,11 +3182,18 @@ fn gal_paint() {
         dc.FillRoundedRectangle(&comum::rr(ok, 13.0, 13.0), &br);
         text(&dc, &br, &tr("OK"), ok, &tf_btn, col(1.0, 1.0, 1.0, 1.0));
         g.hits.push((2, 0, ok));
-        liquid::rim0(&rt, rf(0.0, 0.0, GW, GH), 24.0, dark);
+        if !liquid::golden() {
+            liquid::rim0(&rt, rf(0.0, 0.0, GW, GH), 24.0, dark);
+        }
     }
     ui::gpu_end(&mut g.s);
     if g.glass {
-        backdrop::set(g.back, wpx as f32, hpx as f32, 24.0 * k, if ui::dark() { col(0.13, 0.13, 0.15, 0.86) } else { col(0.96, 0.96, 0.98, 0.86) });
+        let tint = if ui::dark() { col(0.13, 0.13, 0.15, 0.86) } else { col(0.96, 0.96, 0.98, 0.86) };
+        if liquid::golden() {
+            backdrop::set_pieces(g.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: 24.0 * k, continuous: true, ..Default::default() }], tint, 4.5);
+        } else {
+            backdrop::set(g.back, wpx as f32, hpx as f32, 24.0 * k, tint);
+        }
     }
 }
 fn gal_show() {
@@ -3102,6 +3397,9 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
     DefWindowProcW(h, m, wp, lp)
 }
 unsafe extern "system" fn noact_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m==WM_NCHITTEST && h==c().back && c().electron.active() {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
     if m == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
     }
@@ -3347,11 +3645,21 @@ fn run_extra(id: &str) {
 }
 fn hide_now() {
     let cs = c();
+    if cs.closing && std::env::var_os("WACOS_CC_TRACE").is_some(){
+        log!("central saída: concluída em {:.3} ms",anim::now()-cs.close_at);
+    }
     cs.closing = false;
+    cs.detail=None;
+    unsafe { let _=KillTimer(cs.wnd,crate::central_electron_native::REFRESH_TIMER); }
     unsafe {
         let _ = ShowWindow(cs.wnd, SW_HIDE);
         let _ = ShowWindow(cs.back, SW_HIDE);
     }
+    // A árvore de Composição continua existindo com o HWND escondido. Deixa
+    // a raiz transparente antes de restaurar o vidro de reserva; a próxima
+    // abertura não pode mostrar essa árvore antiga enquanto o commit chega.
+    if cs.glass {backdrop::fade(cs.back,0.0,1.0,0.0,0.0);}
+    cs.electron.clear(cs.back);
     veil_hide();
 }
 fn close() {
@@ -3364,7 +3672,7 @@ fn close() {
         gal_hide();
     }
     cs.open = false;
-    cs.detail = None; // da próxima vez abre na grade
+    // Mantém o módulo atual durante a saída; a próxima abertura volta à grade.
     menubar::sound_changed(false); // a cápsula do ícone da barra sai
     cs.closed_at = unsafe { GetTickCount() };
     cs.drag = None;
@@ -3718,6 +4026,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_CC_FRAME => {
+            // Um aviso de ponteiro/tecla pode chegar depois do último quadro
+            // da saída. A janela escondida não deve religar o relógio sozinha.
+            if !cs.open && !cs.closing {
+                ui::frame_clock(h,WM_CC_FRAME,false);
+                ui::frame_ack(h,WM_CC_FRAME);
+                return LRESULT(0);
+            }
             let mut knobs = step_knobs();
             let now = anim::now();
             knobs |= cs.luz.passo(cs.hover.x, cs.hover.y, ((now - cs.luz_at) / 1000.0) as f32);
@@ -3745,6 +4060,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_TIMER => {
+            if w.0==crate::central_electron_native::REFRESH_TIMER && cs.open && liquid::golden() {
+                paint();
+                return LRESULT(0);
+            }
             if w.0 == T_POLL && cs.open && cs.drag.is_none() {
                 if cs.detail == Some(Det::Bt) && unsafe { GetTickCount64() }.saturating_sub(BT_READ_AT.load(Ordering::Relaxed)) >= 30000 {
                     load_detail(Det::Bt);
@@ -3856,7 +4175,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_ACTIVATE => {
             let to = HWND(l.0 as *mut c_void);
-            if w.0 & 0xFFFF == WA_INACTIVE as usize && !crate::win_painel::segurando() && !cs.menu && !(cs.editing && (to == gal().w || to == gal().back)) {
+            if !INTERACTIVE_TEST.load(Ordering::Relaxed) && w.0 & 0xFFFF == WA_INACTIVE as usize && !crate::win_painel::segurando() && !cs.menu && !(cs.editing && (to == gal().w || to == gal().back)) {
                 close();
             }
             return LRESULT(0);
@@ -3867,9 +4186,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
 }
 fn formats() {
     let cs = c();
-    let b = ui::fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    let s = ui::fmt(11.0, DWRITE_FONT_WEIGHT_NORMAL);
-    let t = ui::format(11.0, DWRITE_FONT_WEIGHT_MEDIUM, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+    let golden = liquid::golden();
+    let skin = crate::central_electron_skin::formats();
+    let b = if golden { skin.caption } else { ui::fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD) };
+    let s = if golden { skin.detail } else { ui::fmt(11.0, DWRITE_FONT_WEIGHT_NORMAL) };
+    let t = if golden { crate::central_electron_skin::format(12.0, 550.0) } else { ui::format(11.0, DWRITE_FONT_WEIGHT_MEDIUM, false, DWRITE_TEXT_ALIGNMENT_CENTER) };
+    if golden { unsafe { let _ = t.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); } }
     let g = ui::format(14.0, DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER);
     unsafe {
         for tf in [&b, &s, &g] {
@@ -3897,6 +4219,7 @@ pub fn create(hi: HINSTANCE) -> bool {
             return false;
         }
         cs.glass = backdrop::attach(cs.back);
+        if liquid::golden() {cs.electron.prepare();}
         if cs.glass {
             tglass_init(cs.back);
             veil_create(hi);
@@ -3918,13 +4241,103 @@ pub fn create(hi: HINSTANCE) -> bool {
     apps::ours().push(cs.back);
     cs.s.hwnd = cs.wnd;
     formats();
+    if liquid::golden() && !backdrop::current().reduce && cs.glass {
+        // Swap chain, glifos e ícones são preparados com a janela escondida.
+        // A primeira abertura não deve gastar a mola carregando esses recursos.
+        let k=sc();
+        if let Some(dc)=ui::gpu_begin(&mut cs.s,(T_W*k).round() as i32,(panel_h()*k).round() as i32,k) {
+            let mut pieces=Vec::new();
+            unsafe{paint_tahoe_on(&dc,k,T_W,1.0,&mut pieces,true);}
+            ui::gpu_end(&mut cs.s);
+        }
+    }
     let w = cs.wnd.0 as isize;
     std::thread::spawn(move || load_radios(w));
     gal_create(hi);
     true
 }
+/// Local interactive test of the real Golden Gate panel. No full shell, startup registration,
+/// taskbar changes or keyboard/mouse hooks are initialized. Escape/outside click closes the test.
+/// Device controls remain live; use the ordinary photo mode for read-only previews.
+pub fn test_interactive(frosted: bool) -> i32 {
+    use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use comum::windows::Win32::System::Ole::OleInitialize;
+    use comum::windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if OleInitialize(None).is_err() { return 1; }
+        let Ok(module) = GetModuleHandleW(None) else { return 1 };
+        let hi = HINSTANCE(module.0);
+        shell::set_inst(hi);
+        shell::load_settings();
+        // Force only this process's theme. Do not set_foto: native controls and async workers must remain live.
+        let mut overrides = vec![("liquid_glass", "1"), ("golden_gate", "1"), ("leopard", "0")];
+        if frosted { overrides.push(("vidro_real", "0")); }
+        shell::settings_foto(&overrides);
+        let style = backdrop::current();
+        semaforo::forcar(semaforo::Estado {
+            grafite: shell::setting("destaque", "azul").starts_with("grafite"),
+            aqua: style.golden, liquid: style.liquid, leopard: style.leopard,
+        });
+        if !ui::init() || !create(hi) { return 1; }
+        let panel = c().wnd;
+        // Make just this test window discoverable by desktop automation and Alt+Tab.
+        let ex = GetWindowLongPtrW(panel, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(panel, GWL_EXSTYLE, ((ex & !WS_EX_TOOLWINDOW.0) | WS_EX_APPWINDOW.0) as isize);
+        let _ = SetWindowTextW(panel, w!("Golden Gate Control Centre — Local Test"));
+        shell::set_msg_wnd(panel);
+        INTERACTIVE_TEST.store(true, Ordering::Relaxed);
+        toggle();
+        if !c().open { return 1; }
+        // A thread timer guarantees the exit check runs even if a closed window produces no more messages.
+        let heartbeat = SetTimer(None, 0, 100, None);
+        let started = GetTickCount64();
+        let mut msg = MSG::default();
+        let mut result = 0;
+        while c().open || c().closing {
+            let status = GetMessageW(&mut msg, None, 0, 0).0;
+            if status <= 0 {
+                if status < 0 { result = 1; }
+                break;
+            }
+            if msg.message == shell::WM_NA_INTERFACE {
+                shell::roda_na_interface(msg.lParam);
+            } else {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if !IsWindow(panel).as_bool() { break; }
+            // The test never leaves an unattended topmost panel running indefinitely.
+            if GetTickCount64().saturating_sub(started) >= 10 * 60 * 1000 {
+                close();
+                hide_now();
+            }
+        }
+        if heartbeat != 0 { let _ = KillTimer(None, heartbeat); }
+        shell::set_msg_wnd(HWND::default());
+        hide_now();
+        for window in [gal().w, gal().back, c().back, panel] {
+            if !window.0.is_null() && IsWindow(window).as_bool() {
+                backdrop::detach(window);
+                let _ = DestroyWindow(window);
+            }
+        }
+        result
+    }
+}
 pub fn is_open() -> bool {
     c().open
+}
+
+/// Demonstração explícita no desktop completo; não muda ajustes persistentes.
+pub fn demo() {
+    unsafe {
+        let panel=c().wnd;
+        let ex=GetWindowLongPtrW(panel,GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(panel,GWL_EXSTYLE,((ex & !WS_EX_TOOLWINDOW.0)|WS_EX_APPWINDOW.0) as isize);
+        let _=SetWindowTextW(panel,w!("WacOS Control Centre — Live Demo"));
+    }
+    toggle();
 }
 /// nenhuma tela aceita brilho (as teclas F14/F15 voltam para os outros programas)
 pub fn sem_brilho() -> bool {
@@ -4078,7 +4491,8 @@ pub fn toggle() {
     unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let m = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        // O ensaio isolado usa a tela da montagem limpa, independente do cursor.
+        let m = MonitorFromPoint(if INTERACTIVE_TEST.load(Ordering::Relaxed) { POINT::default() } else { pt }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let ok = GetMonitorInfoW(m, &mut mi).as_bool() && (mi.dwFlags & MONITORINFOF_PRIMARY != 0 || menubar::reserved_on(m) > 0);
         CC_MON.store(if ok { m.0 as isize } else { 0 }, Ordering::Relaxed);
@@ -4089,7 +4503,11 @@ pub fn toggle() {
     cs.open_at = anim::now();
     place();
     paint();
+    // O preparo inicial pode alocar texturas. A animação visível começa depois.
+    cs.open_at=anim::now();
+    paint();
     unsafe {
+        if !liquid::leopard(){let _=ShowWindow(cs.back,SW_SHOWNOACTIVATE);}
         let _ = ShowWindow(cs.wnd, SW_SHOW);
         let _ = SetForegroundWindow(cs.wnd);
         let _ = SetFocus(cs.wnd);
@@ -4134,6 +4552,17 @@ pub fn foto(tela_w: f32, detalhe: Option<&str>, editando: bool) {
     }
     let b = ler_brilho();
     with_st(|s| s.bright = b);
+    if crate::foto::central_referencia() {
+        with_st(|s| {
+            s.has_media=false; s.playing=false; s.title.clear(); s.artist.clear();
+            s.art.clear(); s.art_new=true;
+            s.ssid="Home".into(); s.radio=[1,1]; s.airdrop=1;
+            s.focus=false; s.bright=0.74; s.volume=0.56; s.mute=false;
+            if crate::foto::central_referencia_ponte() {
+                s.radio[1]=0; s.airdrop=0; s.bright=0.41; s.volume=0.78;
+            }
+        });
+    }
     cs.open = true;
     cs.editing = editando && tahoe();
     if let Some(d) = detalhe {

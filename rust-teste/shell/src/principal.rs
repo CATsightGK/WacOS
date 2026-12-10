@@ -933,14 +933,16 @@ unsafe extern "system" fn vigia_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
     if m != WM_INPUT {
         return DefWindowProcW(h, m, w_, l);
     }
-    let mut buf = [0u8; 64];
-    let mut n = buf.len() as u32;
+    // GetRawInputData exige alinhamento DWORD; RAWINPUT também contém ponteiros
+    // alinhados a 8 bytes. Um [u8; 64] não oferece essa garantia.
+    let mut ri = RAWINPUT::default();
+    let mut n = std::mem::size_of::<RAWINPUT>() as u32;
     let hdr = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-    if GetRawInputData(HRAWINPUT(l.0 as *mut _), RID_INPUT, Some(buf.as_mut_ptr() as *mut _), &mut n, hdr) == u32::MAX || n < hdr {
+    let received=GetRawInputData(HRAWINPUT(l.0 as *mut _), RID_INPUT, Some(std::ptr::addr_of_mut!(ri).cast()), &mut n, hdr);
+    if received == u32::MAX || received < hdr {
         return DefWindowProcW(h, m, w_, l);
     }
-    let ri = &*(buf.as_ptr() as *const RAWINPUT);
-    if ri.header.dwType != RIM_TYPEKEYBOARD.0 {
+    if ri.header.dwType != RIM_TYPEKEYBOARD.0 || received < hdr+std::mem::size_of_val(&ri.data.keyboard) as u32 {
         return DefWindowProcW(h, m, w_, l);
     }
     let kb = ri.data.keyboard;
@@ -2711,6 +2713,7 @@ pub fn rodar(args: &[String]) -> i32 {
         mesa::run_startup_apps();
         preload_apps();
         sentinela::start(g_msg);
+        if args.iter().any(|a|a=="--demo-control-centre") {central::demo();}
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             mesa::pulse(); // o vigia vê o pulso também com a fila sempre cheia
