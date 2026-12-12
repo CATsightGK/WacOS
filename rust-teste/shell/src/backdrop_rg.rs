@@ -37,6 +37,23 @@ pub mod rg {
     static MSG_WND: AtomicIsize = AtomicIsize::new(0);
     static SEM_RITMO: AtomicBool = AtomicBool::new(false);
     static LIVE_PANEL: AtomicIsize = AtomicIsize::new(0);
+    fn latency_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("WACOS_CC_LATENCY").is_some())
+    }
+    struct Latency { generation:u64, published:u64, count:u64, times:[f64;4] }
+    static LATENCY: Global<Latency> = Global::new(Latency { generation:0, published:0, count:0, times:[0.0;4] });
+    pub fn lumen_latency_start() -> f64 { if latency_enabled() { crate::anim::now() } else { 0.0 } }
+    pub fn lumen_latency_end(generation:u64, material_at:f64) {
+        if material_at==0.0 {return;}
+        let l=LATENCY.get();
+        if generation!=l.generation || l.published==generation || l.times[0]<=0.0 {return;}
+        l.published=generation;l.count+=1;
+        if l.count>5 && l.count%15!=0 {return;}
+        let [source,arrived,begin,end]=l.times;
+        let submitted=crate::anim::now();
+        log!("central latência: gen={} entrega_ms={:.3} espera_ms={:.3} montagem_ms={:.3} fila_material_ms={:.3} material_ms={:.3} até_envio_ms={:.3}", generation,arrived-source,begin-arrived,end-begin,material_at-end,submitted-material_at,submitted-source);
+    }
     static LIVE_MESSAGE: AtomicU32 = AtomicU32::new(0);
     static LIVE_AREA: Mutex<RECT> = Mutex::new(RECT{left:0,top:0,right:0,bottom:0});
     static ST_NON_DESK: AtomicBool = AtomicBool::new(true);
@@ -129,6 +146,8 @@ pub mod rg {
         session: Option<GraphicsCaptureSession>,
         pool: Option<Direct3D11CaptureFramePool>,
         frame: Option<Direct3D11CaptureFrame>,
+        captured_ms: f64,
+        arrived_ms: f64,
     }
     struct WinCap {
         h: isize,
@@ -471,6 +490,35 @@ pub mod rg {
         }
     }
 
+    // Quadros novos não esperam outro DwmFlush. O relógio continua como
+    // fallback, usando o mesmo orçamento para não duplicar envios no mesmo ciclo.
+    fn live_frame_due(elapsed:f64,interval:f64)->bool {
+        elapsed >= (interval-0.75).max(0.0)
+    }
+    fn poll_live() {
+        if live_frame_due(crate::anim::now()-rg().last_frame_compose,ui::refraction_frame_ms()) {poll(false);}
+    }
+    #[cfg(test)]
+    mod live_pacing_tests {
+        #[test]
+        fn capture_and_display_wakeups_share_one_budget() {
+            for hz in [60.0_f64,90.0,120.0,144.0,240.0] {
+                for battery in [false,true] {
+                    let target=if battery {hz.min(30.0)}else{hz};
+                    let interval=1000.0/target;
+                    let mut last=-interval;let mut count=0;
+                    for n in 0..hz as usize {
+                        let captured=n as f64*1000.0/hz;
+                        for wake in [captured,captured+0.5] {
+                            if super::live_frame_due(wake-last,interval) {last=wake;count+=1;}
+                        }
+                    }
+                    if battery {assert!((28..=30).contains(&count),"{hz} Hz: {count}");}
+                    else {assert_eq!(count,hz as usize,"{hz} Hz");}
+                }
+            }
+        }
+    }
     unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         let r = rg();
         if m == reg_msg("ShellVidroFoto") {
@@ -486,7 +534,7 @@ pub mod rg {
         }
         if m == WM_RG_LIVE {
             ui::frame_ack(h,WM_RG_LIVE);
-            if LIVE_PANEL.load(Ordering::Relaxed)!=0 {poll(false);}
+            if LIVE_PANEL.load(Ordering::Relaxed)!=0 {poll_live();}
             return LRESULT(0);
         }
         if m == WM_RG_FRAME {
@@ -497,9 +545,9 @@ pub mod rg {
             } else {
                 CAP_DIRTY.store(true, Ordering::SeqCst);
             }
-            // A captura só marca o quadro mais recente. A montagem e o aviso à
-            // Central saem pelo relógio da tela, sem timer de 16 ms concorrente.
-            if LIVE_PANEL.load(Ordering::Relaxed)!=0 {return LRESULT(0);}
+            // Usa já o quadro mais recente quando houver orçamento; esperar
+            // apenas o relógio acrescentava um ciclo inteiro à refração.
+            if LIVE_PANEL.load(Ordering::Relaxed)!=0 {poll_live();return LRESULT(0);}
             static LAST: Global<f64> = Global::new(0.0);
             // só o papel de parede animado mudando: 30 por segundo
             let so_papel = w.0 == 1 && !CAP_DIRTY.load(Ordering::SeqCst) && !ST_NON_DESK.load(Ordering::SeqCst);
@@ -662,7 +710,10 @@ pub mod rg {
                 let Ok(f) = pl.TryGetNextFrame() else { return Ok(()) };
                 let cs = f.ContentSize().unwrap_or_default();
                 let dirty = f.DirtyRegions().ok();
-                let old = c.m.lock().unwrap().frame.replace(f);
+                let (captured_ms,arrived_ms)=if latency_enabled() {
+                    (f.SystemRelativeTime().map(|t|t.Duration as f64/10_000.0).unwrap_or(0.0),crate::anim::now())
+                } else {(0.0,0.0)};
+                let old = {let mut m=c.m.lock().unwrap();m.captured_ms=captured_ms;m.arrived_ms=arrived_ms;m.frame.replace(f)};
                 if let Some(o) = old {
                     let _ = o.Close(); // devolve o buffer
                 }
@@ -1163,6 +1214,9 @@ pub mod rg {
         }
         let caps = r.caps.clone();
         let locks: Vec<_> = caps.iter().map(|c| c.m.lock().unwrap()).collect(); // os quadros não são trocados até o fim
+        let trace=latency_enabled() && LIVE_PANEL.load(Ordering::Relaxed)!=0;
+        let begin=if trace {crate::anim::now()} else {0.0};
+        let (mut source_at,mut arrived_at)=(0.0,0.0);
         papel_atual();
         let mut keep = 0usize;
         let all = ALL_DIRTY.swap(false, Ordering::SeqCst);
@@ -1190,6 +1244,9 @@ pub mod rg {
                         continue;
                     }
                     let res = (|| -> Result<()> {
+                        if trace && c.fresh.load(Ordering::Relaxed) && locks[i].captured_ms>source_at {
+                            source_at=locks[i].captured_ms;arrived_at=locks[i].arrived_ms;
+                        }
                         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
                         let sf: IDXGISurface = access.GetInterface()?;
                         let cs = frame.ContentSize()?;
@@ -1231,6 +1288,7 @@ pub mod rg {
             hr
         };
         drop(locks);
+        if trace {let l=LATENCY.get();l.generation=MONTAGEM.load(Ordering::SeqCst);l.times=[source_at,arrived_at,begin,crate::anim::now()];}
         {
             // nenhuma janela entregou quadro (captura recusada: VM, área remota, política): o fundo ficaria PRETO. Depois
             // de 3 s assim, o vidro real desiste e volta o fosco (só se a captura NUNCA funcionou)

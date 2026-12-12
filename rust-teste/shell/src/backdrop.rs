@@ -151,6 +151,9 @@ pub fn lumen_generation() -> u64 {
 pub fn lumen_scene(rect: RECT) -> Option<(u64, RECT, Vec<u8>)> {
     rg::lumen_scene(rect)
 }
+/// Medições opcionais da idade do quadro, sem alterar o caminho normal.
+pub fn lumen_latency_start()->f64 {rg::lumen_latency_start()}
+pub fn lumen_latency_end(generation:u64,start:f64) {rg::lumen_latency_end(generation,start);}
 pub fn lumen_gpu_scene() -> Option<(u64, RECT, comum::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D)> {
     rg::lumen_gpu_scene()
 }

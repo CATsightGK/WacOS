@@ -11,15 +11,19 @@ scene includes known window-shadow layers with premultiplied alpha in their
 desktop stacking order; unrelated transparent overlays and the glass itself
 remain excluded. Shadow captures have a separate bound and do not consume the
 normal content-window budget. Capture
-sessions set their update interval before starting; composition follows the DWM
-clock and the selected display rate, retaining the existing 30 Hz battery-saving
-limit. Scene filters and group shadows are cached independently of control
+sessions set their update interval before starting. Fresh captures can trigger
+composition immediately within the selected display-rate budget; the DWM clock
+is a fallback and shares that same budget, retaining the existing 30 Hz
+battery-saving limit. Scene filters and group shadows are cached independently of control
 deformation.
 
 `anim.rs::control_entry` animates individual controls while surrounding diffusion
 stays stationary. `control_exit` uses separate ink, face, rim and optical curves
 with a 267 ms tail. The complete sample margin is prepared while hidden; hiding
-also resets compositor-root opacity before restoring the fallback material.
+also resets compositor-root opacity before restoring the fallback material. The
+optical background uses layered/transparent input styles so pointer movement and
+clicks pass through its padded shadow region to other processes. The original
+input styles are restored on hide; the foreground controls keep their hit targets.
 
 ## Verification
 
@@ -41,3 +45,8 @@ Process-only diagnostic modes (no installation required):
 - `WACOS_CC_GPU_PROBE=<JSON path>`: exercise moving GPU input, cached deformation
   and transparent dismissal. Inspect errors as well as the resulting image;
   photo rendering can fall back when GPU rendering fails.
+
+`WACOS_CC_LATENCY=1` enables process-only capture/CPU queue timings and
+nonblocking GPU-completion queries. Capture timestamps use the compositor clock;
+GPU completion is sampled and is an upper bound, not a measurement of physical
+display latency. The normal rendering path does not allocate these queries.

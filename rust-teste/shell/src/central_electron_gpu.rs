@@ -310,6 +310,7 @@ pub(crate) struct Renderer {
     scene_geometry: Option<SceneGeometry>,
     shadow_geometry: Option<(scene::Rect, f32)>,
     output_bitmap: Option<ID2D1Bitmap>,
+    latency_queries: std::collections::VecDeque<(ID3D11Query,f64,u64)>,
 }
 impl Renderer {
     pub(crate) fn new(device: ID3D11Device) -> Result<Self> {
@@ -404,7 +405,26 @@ impl Renderer {
                 scene_geometry: None,
                 shadow_geometry: None,
                 output_bitmap: None,
+                latency_queries: std::collections::VecDeque::new(),
             })
+        }
+    }
+    // Consulta não bloqueante: mede a fila real da GPU sem Map/espera por quadro.
+    fn trace_gpu(&mut self,generation:u64,started:f64) {
+        if started==0.0 {return;}
+        unsafe {
+            while let Some((query,start,gen))=self.latency_queries.front() {
+                let mut done=BOOL(0);
+                if self.context.GetData(query,Some((&mut done as *mut BOOL).cast()),size_of::<BOOL>() as u32,D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32).is_err() || !done.as_bool() {break;}
+                if gen%15==0 {crate::log!("central latência GPU: gen={} até_concluir_ms={:.3} pendentes={}",gen,crate::anim::now()-start,self.latency_queries.len());}
+                self.latency_queries.pop_front();
+            }
+            if self.latency_queries.len()<64 {
+                let mut query=None;
+                if self.device.CreateQuery(&D3D11_QUERY_DESC{Query:D3D11_QUERY_EVENT,MiscFlags:0},Some(&mut query)).is_ok() {
+                    if let Some(query)=query {self.context.End(&query);self.latency_queries.push_back((query,started,generation));}
+                }
+            }
         }
     }
     unsafe fn dispatch(
@@ -995,6 +1015,7 @@ pub struct Native {
     motion: crate::anim::ControlExit,
     offset: (f32, f32),
     panel: Option<RECT>,
+    input_style: Option<u32>,
     size: (i32, i32),
     density: f32,
 }
@@ -1029,6 +1050,14 @@ impl Native {
         }
     }
     pub fn clear(&mut self, back: HWND) {
+        if let Some(original)=self.input_style.take() {
+            unsafe {
+                use comum::windows::Win32::UI::WindowsAndMessaging::*;
+                let mask=(WS_EX_LAYERED|WS_EX_TRANSPARENT).0;
+                let current=GetWindowLongPtrW(back,GWL_EXSTYLE) as u32;
+                SetWindowLongPtrW(back,GWL_EXSTYLE,((current & !mask)|(original & mask)) as isize);
+            }
+        }
         crate::backdrop::lumen_live(HWND::default(), 0, None);
         crate::backdrop::lumen_content_only(back, false);
         if let Some(dc) =
@@ -1148,6 +1177,7 @@ impl Native {
         );
         let renderer = self.renderer.as_mut().unwrap();
         renderer.motion = self.motion;
+        let latency_started=crate::backdrop::lumen_latency_start();
         let updated = self.key != key || self.generation != Some(generation);
         if updated {
             let _trace = Trace::new("material");
@@ -1264,6 +1294,19 @@ impl Native {
                 );
             }
             crate::backdrop::content_end(back);
+            crate::backdrop::lumen_latency_end(generation,latency_started);
+            renderer.trace_gpu(generation,latency_started);
+        }
+        // HTTRANSPARENT sozinho só atravessa janelas da mesma thread. O
+        // fundo óptico precisa deixar hover/cliques chegarem a outros apps.
+        if self.input_style.is_none() {
+            unsafe {
+                use comum::windows::Win32::UI::WindowsAndMessaging::*;
+                let original=GetWindowLongPtrW(back,GWL_EXSTYLE) as u32;
+                SetWindowLongPtrW(back,GWL_EXSTYLE,(original|WS_EX_LAYERED.0|WS_EX_TRANSPARENT.0) as isize);
+                let _=SetLayeredWindowAttributes(back,COLORREF(0),255,LWA_ALPHA);
+                self.input_style=Some(original);
+            }
         }
         crate::backdrop::lumen_content_only(back, true);
         self.offset = (dx * dpr, dy * dpr);
