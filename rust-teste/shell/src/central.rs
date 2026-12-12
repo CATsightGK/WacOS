@@ -1689,11 +1689,31 @@ fn track_color() -> Cor {
         col(0xE8 as f32 / 255.0, 0xE8 as f32 / 255.0, 0xE8 as f32 / 255.0, 1.0)
     }
 }
+thread_local! {
+    static PAINT_TIME:std::cell::Cell<Option<f64>>=const {std::cell::Cell::new(None)};
+    static PAINT_TICK:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+}
+// Um único instante para todas as camadas do quadro, inclusive pinturas aninhadas.
+struct PaintFrame {previous_time:Option<f64>,previous_tick:bool}
+impl PaintFrame {
+    fn enter(tick:bool)->Self {
+        let previous_time=PAINT_TIME.with(|time| {let old=time.get();if old.is_none(){time.set(Some(anim::now()));}old});
+        let previous_tick=PAINT_TICK.with(|on|on.replace(on.get()||tick));
+        Self {previous_time,previous_tick}
+    }
+}
+impl Drop for PaintFrame {
+    fn drop(&mut self) {
+        PAINT_TIME.with(|time|time.set(self.previous_time));
+        PAINT_TICK.with(|on|on.set(self.previous_tick));
+    }
+}
+fn paint_clock_now()->f64 {PAINT_TIME.with(|time|time.get()).unwrap_or_else(anim::now)}
 fn motion() -> anim::Panel {
     if c().foto.is_some() {
         return anim::Panel::default();
     }
-    let now = anim::now();
+    let now = paint_clock_now();
     // fechar no meio da abertura sai de onde estava, sem voltar a opaco
     if liquid::golden() && c().closing && !anim::reduce_motion() {
         let phase=anim::control_exit(now-c().close_at);
@@ -1732,11 +1752,29 @@ fn refresh_art(dc: &ID2D1DeviceContext, st: &State) {
         c().art = if st.art.is_empty() { None } else { ui::bitmap(&rt_of(dc), st.art_w, st.art_h, &st.art) };
     }
 }
+fn trace_transition() {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    if !*ON.get_or_init(||std::env::var_os("WACOS_CC_ANIMATION_TRACE").is_some()) {return;}
+    let cs=c();
+    if !liquid::golden() || cs.foto.is_some() || !unsafe{IsWindowVisible(cs.wnd)}.as_bool() {return;}
+    let (phase,elapsed)=if cs.closing {("saida",anim::now()-cs.close_at)} else if cs.open {("entrada",anim::now()-cs.open_at)} else {return;};
+    if elapsed<350.0 {log!("central transição: fase={} t_ms={:.3}",phase,elapsed);}
+}
 fn paint() {
+    let _frame=PaintFrame::enter(false);
     let cs = c();
     if !cs.open && !cs.closing && cs.foto.is_none() {
         return;
     }
+    // Capturas e leituras assíncronas atualizam o estado, mas a entrada/saída
+    // visível é pintada só pelo relógio. Evita duas filas de GPU concorrentes.
+    if liquid::golden() && !anim::reduce_motion() && cs.foto.is_none()
+        && !motion().done && unsafe{IsWindowVisible(cs.wnd)}.as_bool()
+        && !PAINT_TICK.with(|on|on.get()) {
+        ui::frame_clock(cs.wnd,WM_CC_FRAME,true);
+        return;
+    }
+    trace_transition();
     if tahoe() {
         paint_tahoe();
         return;
@@ -2320,7 +2358,7 @@ fn press_grow() -> f32 {
     if anim::reduce_motion() {
         return 0.0;
     }
-    let now = anim::now();
+    let now = paint_clock_now();
     if cs.press.x >= 0.0 {
         return anim::spring(((now - cs.press_at) / 1000.0) as f32, 0.5, 0.85);
     }
@@ -2334,13 +2372,13 @@ fn press_grow() -> f32 {
 /// Diagnóstico opt-in para inspecionar uma fase sem depender da captura coincidir com ela.
 fn opening_elapsed()->f64 {
     static HOLD:std::sync::OnceLock<Option<f64>>=std::sync::OnceLock::new();
-    HOLD.get_or_init(||std::env::var("WACOS_CC_OPEN_HOLD_MS").ok()?.parse::<f64>().ok().filter(|v|v.is_finite())).unwrap_or_else(||anim::now()-c().open_at)
+    HOLD.get_or_init(||std::env::var("WACOS_CC_OPEN_HOLD_MS").ok()?.parse::<f64>().ok().filter(|v|v.is_finite())).unwrap_or_else(||paint_clock_now()-c().open_at)
 }
 fn material_motion()->anim::ControlExit {
     let cs=c();
     if !liquid::golden() || anim::reduce_motion() || cs.foto.is_some(){return anim::ControlExit::default();}
     if cs.closing {
-        let mut phase=anim::control_exit(anim::now()-cs.close_at);
+        let mut phase=anim::control_exit(paint_clock_now()-cs.close_at);
         let start=anim::control_entry(cs.close_at-cs.open_at);
         phase.face*=start.glass;phase.rim*=start.glass;phase.ink*=start.ink;phase
     } else if cs.open {
@@ -2348,22 +2386,34 @@ fn material_motion()->anim::ControlExit {
         anim::ControlExit{face:entry.glass,rim:entry.glass,ink:entry.ink,zone:entry.zone,..Default::default()}
     } else {anim::ControlExit::default()}
 }
-fn control_deformation(r:RectF)->(f32,f32,f32) {
-    let cs=c();
-    if !liquid::golden() || anim::reduce_motion() || cs.foto.is_some(){return (1.0,1.0,(r.top+r.bottom)*0.5);}
-    if cs.closing {let start=anim::control_entry(cs.close_at-cs.open_at);(start.sx,start.sy*material_motion().stretch,r.bottom)}
-    else {let entry=anim::control_entry(opening_elapsed());(entry.sx,entry.sy,(r.top+r.bottom)*0.5)}
+fn control_pose(r:RectF,entry:anim::ControlEntry,closing:bool,stretch:f32)->(f32,f32,f32,f32) {
+    let center=(r.top+r.bottom)*0.5;
+    if closing {
+        // A entrada encolhe em torno do centro. A saída estica a partir da
+        // borda inferior já transformada, sem saltar ao trocar a âncora.
+        (entry.sx,entry.sy*stretch,r.bottom,(1.0-entry.sy)*(center-r.bottom))
+    } else {(entry.sx,entry.sy,center,0.0)}
 }
-fn control_transform(r:RectF)->Matrix3x2 {let(sx,sy,cy)=control_deformation(r);comum::mat::scale(sx,sy,(r.left+r.right)*0.5,cy)}
+fn control_deformation(r:RectF)->(f32,f32,f32,f32) {
+    let cs=c();
+    if !liquid::golden() || anim::reduce_motion() || cs.foto.is_some(){return (1.0,1.0,(r.top+r.bottom)*0.5,0.0);}
+    if cs.closing {control_pose(r,anim::control_entry(cs.close_at-cs.open_at),true,material_motion().stretch)}
+    else {control_pose(r,anim::control_entry(opening_elapsed()),false,1.0)}
+}
+fn control_transform(r:RectF)->Matrix3x2 {
+    let(sx,sy,cy,dy)=control_deformation(r);
+    let mut transform=comum::mat::scale(sx,sy,(r.left+r.right)*0.5,cy);
+    transform.M32+=dy;transform
+}
 fn motion_rect(r:RectF)->RectF {
-    let(sx,sy,cy)=control_deformation(r);let cx=(r.left+r.right)*0.5;
-    rf(cx+(r.left-cx)*sx,cy+(r.top-cy)*sy,cx+(r.right-cx)*sx,cy+(r.bottom-cy)*sy)
+    let(sx,sy,cy,dy)=control_deformation(r);let cx=(r.left+r.right)*0.5;
+    rf(cx+(r.left-cx)*sx,cy+(r.top-cy)*sy+dy,cx+(r.right-cx)*sx,cy+(r.bottom-cy)*sy+dy)
 }
 /// Geometria do skin, independente dos dispositivos e da ordem dos hits.
 fn detail_animation() -> (RectF, f32) {
     let cs=c();
     let still=anim::reduce_motion() || cs.foto.is_some();
-    let elapsed=((anim::now()-cs.detail_at)/1000.0) as f32;
+    let elapsed=((paint_clock_now()-cs.detail_at)/1000.0) as f32;
     let e=if still {1.0} else {anim::spring(elapsed,0.22,0.92).min(1.0)};
     let ev=if still {1.0} else {anim::spring(elapsed,0.07,0.95).min(1.0)};
     let full=rf(T_M,T_M,T_W-T_M,T_M+detail_h());
@@ -4033,6 +4083,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 ui::frame_ack(h,WM_CC_FRAME);
                 return LRESULT(0);
             }
+            let _frame=PaintFrame::enter(true);
             let mut knobs = step_knobs();
             let now = anim::now();
             knobs |= cs.luz.passo(cs.hover.x, cs.hover.y, ((now - cs.luz_at) / 1000.0) as f32);
@@ -4615,6 +4666,40 @@ pub fn foto_repinta() {
 #[cfg(test)]
 mod testes_brilho {
     use super::*;
+    #[test]
+    fn closing_handoff_preserves_partially_open_geometry() {
+        let r=rf(8.0,10.0,148.0,150.0);
+        for ms in [0.0,33.0,80.0,160.0,240.0] {
+            let entry=anim::control_entry(ms);
+            let a=control_pose(r,entry,false,1.0);
+            let b=control_pose(r,entry,true,1.0);
+            for y in [r.top,r.bottom] {
+                let opening=a.2+(y-a.2)*a.1+a.3;
+                let closing=b.2+(y-b.2)*b.1+b.3;
+                assert!((opening-closing).abs()<0.0001,"{ms} ms: {opening} != {closing}");
+            }
+            assert_eq!(a.0,b.0);
+        }
+    }
+    #[test]
+    fn frame_time_is_shared_and_restored_across_nested_paints() {
+        assert_eq!(PAINT_TIME.with(|v|v.get()),None);
+        assert!(!PAINT_TICK.with(|v|v.get()));
+        {
+            let _outer=PaintFrame::enter(true);
+            let first=paint_clock_now();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            {
+                let _inner=PaintFrame::enter(false);
+                assert_eq!(paint_clock_now(),first);
+                assert!(PAINT_TICK.with(|v|v.get()));
+            }
+            assert_eq!(paint_clock_now(),first);
+            assert!(PAINT_TICK.with(|v|v.get()));
+        }
+        assert_eq!(PAINT_TIME.with(|v|v.get()),None);
+        assert!(!PAINT_TICK.with(|v|v.get()));
+    }
     /// arrastando: poucos valores vão para o monitor, e o último sempre chega (PR #27 do GitHub)
     #[test]
     fn fila_do_brilho() {

@@ -19,7 +19,10 @@ deformation.
 
 `anim.rs::control_entry` animates individual controls while surrounding diffusion
 stays stationary. `control_exit` uses separate ink, face, rim and optical curves
-with a 267 ms tail. The complete sample margin is prepared while hidden; hiding
+with a 267 ms tail. Visible opening/closing paints use one display-clock owner
+and a shared frame timestamp for geometry, glass and ink; capture updates remain
+immediate after the transition settles. Closing during entry retains the current
+control position when changing its stretch anchor. The complete sample margin is prepared while hidden; hiding
 also resets compositor-root opacity before restoring the fallback material. The
 optical background uses layered/transparent input styles so pointer movement and
 clicks pass through its padded shadow region to other processes. The original
@@ -50,3 +53,6 @@ Process-only diagnostic modes (no installation required):
 nonblocking GPU-completion queries. Capture timestamps use the compositor clock;
 GPU completion is sampled and is an upper bound, not a measurement of physical
 display latency. The normal rendering path does not allocate these queries.
+
+`WACOS_CC_ANIMATION_TRACE=1` records visible transition paint times for repeated
+opening/closing comparisons. It is off by default.
