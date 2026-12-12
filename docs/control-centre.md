@@ -6,7 +6,11 @@ across `central_material.rs` and `central_electron_{skin,optics,scene,native,gpu
 `central_electron_gpu.hlsl` implements the live GPU material. CPU optics remain the
 photo comparison reference. Reduced transparency retains the existing fallback.
 
-Live refraction consumes clean Direct3D textures from `backdrop_rg.rs`. Capture
+Live refraction consumes clean Direct3D textures from `backdrop_rg.rs`. The
+scene includes known window-shadow layers with premultiplied alpha in their
+desktop stacking order; unrelated transparent overlays and the glass itself
+remain excluded. Shadow captures have a separate bound and do not consume the
+normal content-window budget. Capture
 sessions set their update interval before starting; composition follows the DWM
 clock and the selected display rate, retaining the existing 30 Hz battery-saving
 limit. Scene filters and group shadows are cached independently of control

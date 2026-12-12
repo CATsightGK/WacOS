@@ -921,6 +921,8 @@ pub mod rg {
                 after_mesa: bool,
                 areas: Vec<RECT>,
                 mon: RECT,
+                content: usize,
+                shadows: usize,
             }
             unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
                 let cx = &mut *(lp.0 as *mut Cx);
@@ -939,27 +941,34 @@ pub mod rg {
                     }
                     return TRUE;
                 }
+                let class = class_of(h);
+                // Sombras são conteúdo do fundo, não vidro: preserva o alfa
+                // e a ordem real delas para a lente não cortar a cauda.
+                let shadow = matches!(class.as_str(), "ShellSombra" | "MacJanelaSombra");
                 let mut mesa = false;
-                if pid == cx.me {
-                    // do Shell só a mesa (papel de parede); o resto é o próprio vidro
-                    if class_of(h) != "SequoiaMesa" {
+                if pid == cx.me && !shadow {
+                    // Do Shell entram a mesa e as sombras, nunca o próprio vidro.
+                    if class != "SequoiaMesa" {
                         return TRUE;
                     }
                     mesa = true;
                 }
-                if cx.out.len() >= 10 && !mesa {
-                    return TRUE; // cheio: só falta a mesa
+                // As sombras não consomem as dez vagas de conteúdo; só captura
+                // as visíveis atrás do vidro, com um limite separado de dez.
+                if (!mesa && !shadow && cx.content >= 10) || (shadow && cx.shadows >= 10) {
+                    return TRUE;
                 }
-                // camadas transparentes por cima de tudo (sombras de janelas, o overlay da NVIDIA): não são conteúdo
+                // Continua excluindo overlays alheios (ex.: NVIDIA), mas não
+                // as camadas de sombra conhecidas que fazem parte da cena.
                 let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-                if ex & WS_EX_TRANSPARENT.0 != 0 || (ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0) {
+                if !shadow && (ex & WS_EX_TRANSPARENT.0 != 0 || (ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0)) {
                     return TRUE;
                 }
                 let r = bounds(h);
                 if r.right - r.left < 2 || r.bottom - r.top < 2 || inter(&r, &cx.mon).is_none() {
                     return TRUE;
                 }
-                if !mesa && cx.out.len() >= SEMPRE {
+                if !mesa && (shadow || cx.content >= SEMPRE) {
                     // além das de cima: só se alguma parte dela aparece atrás de uma peça
                     let b = offset(r, -cx.mon.left, -cx.mon.top);
                     let mut aparece = false;
@@ -982,6 +991,7 @@ pub mod rg {
                     CombineRgn(cx.covered, cx.covered, cx.tmp, RGN_OR);
                 }
                 cx.out.push(h.0 as isize);
+                if shadow { cx.shadows += 1; } else if !mesa { cx.content += 1; }
                 if mesa && ex & WS_EX_LAYERED.0 != 0 {
                     cx.after_mesa = true; // mesa transparente: falta o fundo dela
                     return TRUE;
@@ -989,7 +999,7 @@ pub mod rg {
                 BOOL::from(!mesa) // a mesa é a última
             }
             unsafe {
-                let mut cx = Cx { out: Vec::new(), me: GetCurrentProcessId(), covered: CreateRectRgn(0, 0, 0, 0), tmp: CreateRectRgn(0, 0, 0, 0), after_mesa: false, areas: glass_areas(), mon: r.mon };
+                let mut cx = Cx { out: Vec::new(), me: GetCurrentProcessId(), covered: CreateRectRgn(0, 0, 0, 0), tmp: CreateRectRgn(0, 0, 0, 0), after_mesa: false, areas: glass_areas(), mon: r.mon, content: 0, shadows: 0 };
                 let _ = EnumWindows(Some(cb), LPARAM(&mut cx as *mut _ as isize));
                 let _ = DeleteObject(cx.covered);
                 let _ = DeleteObject(cx.tmp);
