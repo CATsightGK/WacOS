@@ -37,6 +37,7 @@ pub mod rg {
     static MSG_WND: AtomicIsize = AtomicIsize::new(0);
     static SEM_RITMO: AtomicBool = AtomicBool::new(false);
     static LIVE_PANEL: AtomicIsize = AtomicIsize::new(0);
+    static DESKTOP_DIRTY: AtomicBool = AtomicBool::new(false);
     fn latency_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("WACOS_CC_LATENCY").is_some())
@@ -218,6 +219,9 @@ pub mod rg {
         mon: RECT,
         msg_wnd: HWND,
         caps: Vec<Arc<WinCap>>,
+        desktop: Option<crate::central_desktop_capture::DesktopScene>,
+        desktop_failed: bool,
+        desktop_checked: bool,
         cap_failed: HashMap<isize, u32>,
         pending: Vec<isize>,
         composed: Vec<RECT>,
@@ -254,6 +258,26 @@ pub mod rg {
     pub fn lumen_gpu_scene() -> Option<(u64, RECT, ID3D11Texture2D)> {
         let r=rg();
         if !r.active {return None;}
+        if LIVE_PANEL.load(Ordering::Relaxed)!=0 {
+            if let (Some(scene),Some(context))=(&mut r.desktop,&r.ctx) {
+                if let Some(frame)=scene.sample(context) {
+                    let blank=!r.desktop_checked && unsafe {
+                        quadro_preto(&frame.2,(frame.1.right-frame.1.left) as u32,(frame.1.bottom-frame.1.top) as u32)
+                    };
+                    if !blank {
+                        r.desktop_checked=true;
+                        if latency_enabled() {
+                            let timing=LATENCY.get();timing.generation=frame.0;timing.times=scene.timing();
+                        }
+                        return Some(frame);
+                    }
+                    if !scene.pending() {
+                        log!("central cena DWM: quadro vazio recusado; refração por janela mantida");
+                        r.desktop.take();r.desktop_failed=true;
+                    }
+                }
+            }
+        }
         let texture=r.tex.clone()?;
         let mut monitor=r.mon;
         monitor.right=monitor.right.min(monitor.left+r.tex_w as i32);
@@ -268,6 +292,7 @@ pub mod rg {
             let area=offset(area,-r.mon.left,-r.mon.top);
             inside(&area,&r.composed)
         };
+        if !rg().desktop_checked && rg().desktop.as_ref().is_some_and(|scene|scene.pending()) {return false;}
         if ready{return true;}
         ALL_DIRTY.store(true,Ordering::SeqCst);CAP_DIRTY.store(true,Ordering::SeqCst);
         poll(false);
@@ -281,6 +306,21 @@ pub mod rg {
         let mut old=LIVE_AREA.lock().unwrap();
         let changed=*old!=new||LIVE_PANEL.load(Ordering::Relaxed)!=handle;
         *old=new;drop(old);LIVE_MESSAGE.store(message,Ordering::Relaxed);LIVE_PANEL.store(handle,Ordering::Relaxed);
+        if handle==0 {
+            rg().desktop.take();
+            rg().desktop_failed=false;
+        } else if rg().desktop.is_none() && !rg().desktop_failed && std::env::var("WACOS_CC_NATIVE_SCENE").as_deref()!=Ok("0") {
+            let r=rg();
+            if let Some(device)=&r.d3d {
+                match crate::central_desktop_capture::DesktopScene::start(device,r.mon) {
+                    Ok(scene)=>{r.desktop_checked=false;r.desktop=Some(scene);},
+                    Err(error)=>{
+                        r.desktop_failed=true;
+                        log!("central cena DWM: montagem por janela mantida ({:08X} {})",error.code().0 as u32,error.message());
+                    }
+                }
+            }
+        }
         ui::frame_clock(HWND(MSG_WND.load(Ordering::Relaxed) as *mut _),WM_RG_LIVE,handle!=0);
         if changed {
             if handle!=0 {log!("central refração: alvo {:.2} Hz, economia={}",1000.0/ui::refraction_frame_ms(),crate::leve::economia());}
@@ -457,6 +497,13 @@ pub mod rg {
     }
     fn class_of(h: HWND) -> String {
         shell::class_name(h)
+    }
+    /// O callback da cena usa o mesmo orçamento e aviso coalescido das capturas anteriores.
+    pub(crate) fn desktop_frame_ready() {
+        if LIVE_PANEL.load(Ordering::Relaxed)!=0 {
+            FRAME_DIRTY.store(true,Ordering::SeqCst);
+            post_frame(1);
+        }
     }
     fn post_frame(w: usize) {
         let mw = MSG_WND.load(Ordering::Relaxed);
@@ -1317,6 +1364,9 @@ pub mod rg {
         if ev != EVENT_SYSTEM_FOREGROUND && (obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || GetAncestor(h, GA_ROOT) != h) {
             return;
         }
+        if LIVE_PANEL.load(Ordering::Relaxed)!=0 && rg().desktop.is_some() {
+            DESKTOP_DIRTY.store(true,Ordering::SeqCst);
+        }
         post_frame(0);
     }
 
@@ -1403,7 +1453,14 @@ pub mod rg {
         }
         r.busy = true;
         let t0 = crate::anim::now();
-        if refresh {
+        let desktop_dirty=DESKTOP_DIRTY.swap(false,Ordering::SeqCst);
+        if refresh || desktop_dirty {
+            if let Some(scene)=&mut r.desktop {
+                if let Err(error)=scene.refresh() {
+                    log!("central cena DWM: montagem por janela retomada ({:08X})",error.code().0 as u32);
+                    r.desktop.take();r.desktop_failed=true;
+                }
+            }
             refresh_windows();
             // A imagem inicial pode terminar na thread do papel depois da primeira
             // montagem. Uma Central parada também precisa receber esse resultado.
@@ -1623,6 +1680,7 @@ pub mod rg {
             } else {
                 let _ = KillTimer(r.msg_wnd, T_RG);
                 let _ = KillTimer(r.msg_wnd, T_RG + 1);
+                r.desktop.take();
                 stop_caps();
             }
         }

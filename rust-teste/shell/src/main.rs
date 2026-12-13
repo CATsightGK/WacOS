@@ -78,6 +78,8 @@ mod central_electron_scene;
 mod central_electron_skin;
 mod central_electron_native;
 mod central_electron_gpu;
+mod central_desktop_capture;
+mod central_capture_check;
 mod composicao;
 mod leve;
 mod neve; // a neve da barra de menus e do Dock (neve=1)
@@ -130,6 +132,10 @@ fn instala_panico() {
 fn main() {
     instala_panico();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Verificação passiva: sem Shell, ganchos, diálogos, ativação ou janelas na tela.
+    if let Some(path)=args.iter().find_map(|a|a.strip_prefix("--check-control-centre-scene=")) {
+        std::process::exit(central_capture_check::run(path));
+    }
     // Local interactive panel test: bypass full-shell startup, input hooks and installation logic.
     if args.iter().any(|a| a == "--test-control-centre") {
         if let Some(out)=args.iter().find_map(|a|a.strip_prefix("--test-log=")) {
