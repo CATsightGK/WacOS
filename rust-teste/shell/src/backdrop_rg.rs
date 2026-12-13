@@ -287,6 +287,9 @@ pub mod rg {
     /// A margem óptica recém-aberta também precisa de pixels válidos antes da
     /// primeira publicação. Fora das áreas montadas, a textura ainda é preta.
     pub fn lumen_prepare_region(area:RECT)->bool {
+        // A cena DWM validada já cobre o monitor inteiro, inclusive com o painel
+        // oculto; não depende das regiões da montagem antiga por janela.
+        {let r=rg();if r.desktop_checked && r.desktop.is_some() && inside(&area,std::slice::from_ref(&r.mon)){return true;}}
         let ready={let r=rg();
             if !r.active || r.tex.is_none(){return false;}
             let area=offset(area,-r.mon.left,-r.mon.top);

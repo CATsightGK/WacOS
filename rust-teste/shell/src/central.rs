@@ -62,6 +62,8 @@ const TILE_R: f32 = 12.0;
 const WM_CC_FRAME: u32 = WM_APP + 70;
 const WM_CC_UPDATE: u32 = WM_APP + 71;
 const WM_VEIL_CLICK: u32 = WM_APP + 72;
+const WM_CC_SHOW_READY:u32=WM_APP+73;
+const WM_CC_HIDE_READY:u32=WM_APP+74;
 const T_POLL: usize = 1;
 // Desktop inspection can move focus back to the test runner between interactions.
 // Only the standalone test keeps its panel open; Escape and veil clicks still close it.
@@ -236,6 +238,27 @@ struct Slot {
     r: RectF,
     idx: usize,
 }
+// Cada abertura tem um identificador: commits atrasados não podem revelar ou
+// esconder uma abertura nova. O relógio fica em zero durante o preparo oculto.
+#[derive(Default)]
+struct TransitionFrames {epoch:usize,preparing:bool,show_commit:bool,hide_commit:bool}
+impl TransitionFrames {
+    fn cancel(&mut self){self.epoch=self.epoch.wrapping_add(1).max(1);self.preparing=false;self.show_commit=false;self.hide_commit=false;}
+    fn begin(&mut self){self.cancel();self.preparing=true;}
+    fn prepared(&mut self,ready:bool)->Option<usize>{
+        if !self.preparing || self.show_commit || !ready {return None;}
+        self.show_commit=true;Some(self.epoch)
+    }
+    fn reveal(&mut self,epoch:usize)->bool{
+        if epoch!=self.epoch || !self.preparing || !self.show_commit{return false;}
+        self.preparing=false;self.show_commit=false;true
+    }
+    fn closing_frame(&mut self)->Option<usize>{
+        if self.hide_commit{return None;}self.hide_commit=true;Some(self.epoch)
+    }
+    fn can_hide(&self,epoch:usize)->bool{epoch==self.epoch && self.hide_commit && !self.preparing}
+    fn elapsed(&self,now:f64,opened:f64)->f64{if self.preparing{0.0}else{now-opened}}
+}
 struct C {
     wnd: HWND,
     back: HWND,
@@ -247,6 +270,8 @@ struct C {
     closed_at: u32,
     closing: bool,
     close_at: f64,
+    transition: TransitionFrames,
+    ink_visible: bool,
     tf_bold: Option<IDWriteTextFormat>,
     tf_small: Option<IDWriteTextFormat>,
     tf_tile: Option<IDWriteTextFormat>,
@@ -301,6 +326,8 @@ fn c() -> &'static mut C {
         closed_at: 0,
         closing: false,
         close_at: 0.0,
+        transition: TransitionFrames::default(),
+        ink_visible: true,
         tf_bold: None,
         tf_small: None,
         tf_tile: None,
@@ -2371,8 +2398,9 @@ fn press_grow() -> f32 {
 }
 /// Diagnóstico opt-in para inspecionar uma fase sem depender da captura coincidir com ela.
 fn opening_elapsed()->f64 {
+    if c().transition.preparing{return 0.0;}
     static HOLD:std::sync::OnceLock<Option<f64>>=std::sync::OnceLock::new();
-    HOLD.get_or_init(||std::env::var("WACOS_CC_OPEN_HOLD_MS").ok()?.parse::<f64>().ok().filter(|v|v.is_finite())).unwrap_or_else(||paint_clock_now()-c().open_at)
+    HOLD.get_or_init(||std::env::var("WACOS_CC_OPEN_HOLD_MS").ok()?.parse::<f64>().ok().filter(|v|v.is_finite())).unwrap_or_else(||c().transition.elapsed(paint_clock_now(),c().open_at))
 }
 fn material_motion()->anim::ControlExit {
     let cs=c();
@@ -2484,6 +2512,7 @@ fn paint_tahoe() {
         }
         cs.electron_surfaces=surfaces;
     } else if cs.electron.active() { cs.electron.clear(cs.back); }
+    if cs.transition.preparing && optical && !cs.electron.active() {return;}
     // O material inclui a margem de difusão, numa superfície sem recorte no painel.
     let Some(dc) = ui::gpu_begin(&mut cs.s, wpx, hpx, k) else { return };
     if let Some(origin)=cs.foto.filter(|_|liquid::golden() && !backdrop::current().reduce) {
@@ -2508,6 +2537,7 @@ fn paint_tahoe() {
     tglass_end(mo.fade, !real && !liquid::golden());
     veil_opacity(mo.fade);
     let (cx, cy) = (wpx as f32 * 0.80, 0.0);
+    set_ink_visible(!cs.transition.preparing);
     ui::gpu_scale(&cs.s, mo.scale, cx, cy);
     if cs.glass {
         if !optical && (real || liquid::golden()) {
@@ -2517,6 +2547,9 @@ fn paint_tahoe() {
         }
         if optical {cs.electron.fade(cs.back,if liquid::golden() && !anim::reduce_motion(){1.0}else{mo.fade},mo.scale,cx,cy);}
         else {backdrop::fade(cs.back, mo.fade, mo.scale, cx, cy);}
+    }
+    if let Some(epoch)=cs.transition.prepared(!optical || cs.electron.active()) {
+        backdrop::after_commit_tag(cs.wnd,WM_CC_SHOW_READY,epoch);
     }
 }
 /// vidro "clear" da Central do macOS 26, medido na tela (seções 52 e 60): 31 % de um cinza 0,29 por cima do desfoque
@@ -3693,7 +3726,40 @@ fn run_extra(id: &str) {
         _ => {}
     }
 }
+fn set_ink_visible(visible:bool) {
+    let cs=c();
+    if cs.ink_visible!=visible {
+        ui::gpu_motion(&cs.s,1.0,0.0,0.0,if visible{1.0}else{0.0});
+        cs.ink_visible=visible;
+    }
+}
+// A visibilidade dos dois HWNDs muda no mesmo lote, inclusive no cancelamento.
+fn panel_visible(show:bool) {
+    let cs=c();
+    let back=if show && liquid::leopard(){HWND::default()}else{cs.back};
+    let flags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|if show{SWP_SHOWWINDOW}else{SWP_HIDEWINDOW};
+    unsafe {
+        let result=(||->Result<()> {
+            let mut batch=BeginDeferWindowPos(2)?;
+            for h in [back,cs.wnd].into_iter().filter(|h|!h.0.is_null()) {
+                batch=DeferWindowPos(batch,h,None,0,0,0,0,flags)?;
+            }
+            EndDeferWindowPos(batch)
+        })();
+        if result.is_err() {
+            for h in [back,cs.wnd].into_iter().filter(|h|!h.0.is_null()) {let _=ShowWindow(h,if show{SW_SHOWNOACTIVATE}else{SW_HIDE});}
+        }
+    }
+}
+fn reveal_panel() {
+    let cs=c();
+    if !liquid::golden(){set_ink_visible(true);}
+    panel_visible(true);
+    unsafe {let _=SetForegroundWindow(cs.wnd);let _=SetFocus(cs.wnd);SetTimer(cs.wnd,T_POLL,1000,None);}
+    ui::frame_clock(cs.wnd,WM_CC_FRAME,true);
+}
 fn hide_now() {
+    c().transition.cancel();
     let cs = c();
     if cs.closing && std::env::var_os("WACOS_CC_TRACE").is_some(){
         log!("central saída: concluída em {:.3} ms",anim::now()-cs.close_at);
@@ -3701,10 +3767,8 @@ fn hide_now() {
     cs.closing = false;
     cs.detail=None;
     unsafe { let _=KillTimer(cs.wnd,crate::central_electron_native::REFRESH_TIMER); }
-    unsafe {
-        let _ = ShowWindow(cs.wnd, SW_HIDE);
-        let _ = ShowWindow(cs.back, SW_HIDE);
-    }
+    panel_visible(false);
+    set_ink_visible(false);
     // A árvore de Composição continua existindo com o HWND escondido. Deixa
     // a raiz transparente antes de restaurar o vidro de reserva; a próxima
     // abertura não pode mostrar essa árvore antiga enquanto o commit chega.
@@ -3725,6 +3789,9 @@ fn close() {
     // Mantém o módulo atual durante a saída; a próxima abertura volta à grade.
     menubar::sound_changed(false); // a cápsula do ícone da barra sai
     cs.closed_at = unsafe { GetTickCount() };
+    if cs.transition.preparing {
+        hide_now();ui::frame_clock(cs.wnd,WM_CC_FRAME,false);return;
+    }
     cs.drag = None;
     unsafe {
         let _ = KillTimer(cs.wnd, T_POLL);
@@ -4090,12 +4157,23 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             cs.luz_at = now;
             paint();
             if cs.closing && motion().done {
-                hide_now();
+                if let Some(epoch)=cs.transition.closing_frame() {backdrop::after_commit_tag(h,WM_CC_HIDE_READY,epoch);}
                 ui::frame_clock(h, WM_CC_FRAME, false);
             } else if cs.open && motion().done && !knobs && !(cs.detail.is_some() && anim::now() - cs.detail_at < 450.0) && cs.press.x < 0.0 && press_grow() < 0.001 {
                 ui::frame_clock(h, WM_CC_FRAME, false);
             }
             ui::frame_ack(h, WM_CC_FRAME);
+            return LRESULT(0);
+        }
+        WM_CC_SHOW_READY => {
+            if cs.open && cs.transition.reveal(w.0) {
+                cs.open_at=anim::now();
+                reveal_panel();
+            }
+            return LRESULT(0);
+        }
+        WM_CC_HIDE_READY => {
+            if cs.closing && cs.transition.can_hide(w.0) {hide_now();ui::frame_clock(h,WM_CC_FRAME,false);}
             return LRESULT(0);
         }
         WM_CC_UPDATE => {
@@ -4548,6 +4626,8 @@ pub fn toggle() {
         let ok = GetMonitorInfoW(m, &mut mi).as_bool() && (mi.dwFlags & MONITORINFOF_PRIMARY != 0 || menubar::reserved_on(m) > 0);
         CC_MON.store(if ok { m.0 as isize } else { 0 }, Ordering::Relaxed);
     }
+    cs.transition.cancel();
+    if liquid::golden() && cs.glass && !backdrop::current().reduce {cs.transition.begin();set_ink_visible(false);}
     cs.open = true;
     menubar::sound_changed(false);
     cs.closing = false;
@@ -4557,13 +4637,7 @@ pub fn toggle() {
     // O preparo inicial pode alocar texturas. A animação visível começa depois.
     cs.open_at=anim::now();
     paint();
-    unsafe {
-        if !liquid::leopard(){let _=ShowWindow(cs.back,SW_SHOWNOACTIVATE);}
-        let _ = ShowWindow(cs.wnd, SW_SHOW);
-        let _ = SetForegroundWindow(cs.wnd);
-        let _ = SetFocus(cs.wnd);
-        SetTimer(cs.wnd, T_POLL, 1000, None);
-    }
+    if !cs.transition.preparing {reveal_panel();}
     ui::frame_clock(cs.wnd, WM_CC_FRAME, true);
 }
 /// modo foto: a Central aberta (como no PC: embaixo do ícone da barra, à direita) na tela da foto; `detalhe` abre um
@@ -4666,6 +4740,40 @@ pub fn foto_repinta() {
 #[cfg(test)]
 mod testes_brilho {
     use super::*;
+    #[test]
+    fn cold_open_holds_ink_and_glass_until_both_frames_are_prepared() {
+        let mut frames=TransitionFrames::default();frames.begin();
+        for delay in [0.0,16.0,120.0,750.0,5000.0] {
+            let entry=anim::control_entry(frames.elapsed(1000.0+delay,1000.0));
+            assert_eq!((entry.ink,entry.glass,entry.zone),(0.0,0.0,0.0));
+            assert_eq!(frames.prepared(false),None);
+        }
+        let epoch=frames.prepared(true).unwrap();
+        assert_eq!(frames.prepared(true),None);
+        assert!(frames.reveal(epoch));
+        let started=6000.0;
+        assert_eq!(frames.elapsed(started,started),0.0);
+        assert_eq!(frames.elapsed(started+16.0,started),16.0);
+    }
+    #[test]
+    fn cancelled_open_commit_cannot_reveal_a_later_opening() {
+        let mut frames=TransitionFrames::default();frames.begin();
+        let old=frames.prepared(true).unwrap();frames.cancel();frames.begin();
+        assert!(!frames.reveal(old));assert!(frames.preparing);
+        let current=frames.prepared(true).unwrap();assert!(frames.reveal(current));
+        assert!(!frames.reveal(current));
+    }
+    #[test]
+    fn final_close_frame_must_commit_and_stale_close_cannot_hide_reopened_panel() {
+        let mut frames=TransitionFrames::default();frames.begin();
+        let open=frames.prepared(true).unwrap();assert!(frames.reveal(open));
+        assert!(!frames.can_hide(open));
+        let close=frames.closing_frame().unwrap();assert!(frames.can_hide(close));
+        assert_eq!(frames.closing_frame(),None);
+        frames.begin();assert!(!frames.can_hide(close));
+        let reopened=frames.prepared(true).unwrap();assert!(frames.reveal(reopened));
+        assert!(!frames.can_hide(close));
+    }
     #[test]
     fn closing_handoff_preserves_partially_open_geometry() {
         let r=rf(8.0,10.0,148.0,150.0);

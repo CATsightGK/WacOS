@@ -37,7 +37,12 @@ shadows remain cached independently of control deformation.
 stays stationary. `control_exit` uses separate ink, face, rim and optical curves
 with a 267 ms tail. Visible opening/closing paints use one display-clock owner
 and a shared frame timestamp for geometry, glass and ink; capture updates remain
-immediate after the transition settles. Closing during entry retains the current
+immediate after the transition settles. Cold opens hold both layers hidden at phase
+zero until the native material is ready and its initial compositor commit completes.
+The visible clock starts at that handoff; both windows change visibility in one
+batch. Closing waits for the final material commit before hiding. Transition tags
+reject delayed callbacks from cancelled openings or closings.
+Closing during entry retains the current
 control position when changing its stretch anchor. The complete sample margin is prepared while hidden; hiding
 also resets compositor-root opacity before restoring the fallback material. The
 optical background uses layered/transparent input styles so pointer movement and

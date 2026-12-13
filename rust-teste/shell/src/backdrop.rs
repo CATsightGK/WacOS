@@ -1000,13 +1000,15 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
     let _ = apply(e);
 }
 /// avisa (PostMessage(to, msg)) quando o que foi desenhado no vidro já chegou à tela (commit do compositor)
-pub fn after_commit(to: HWND, msg: u32) {
+pub fn after_commit(to: HWND, msg: u32) {after_commit_tag(to,msg,0);}
+/// A marca permite ignorar commits de uma transição já cancelada.
+pub fn after_commit_tag(to: HWND, msg: u32, tag:usize) {
     if let Some(comp) = st().comp.clone() {
         if let Ok(op) = comp.RequestCommitAsync() {
             let t = to.0 as isize;
             let _ = op.SetCompleted(&comum::windows::Foundation::AsyncActionCompletedHandler::new(move |_, _| {
                 unsafe {
-                    let _ = PostMessageW(HWND(t as *mut std::ffi::c_void), msg, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(HWND(t as *mut std::ffi::c_void), msg, WPARAM(tag), LPARAM(0));
                 }
                 Ok(())
             }));
@@ -1014,7 +1016,7 @@ pub fn after_commit(to: HWND, msg: u32) {
         }
     }
     unsafe {
-        let _ = PostMessageW(to, msg, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(to, msg, WPARAM(tag), LPARAM(0));
     }
 }
 /// Captura de Tela do projeto: mostrar as peças só durante a foto (o fosco sempre aparece)
