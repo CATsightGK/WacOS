@@ -49,6 +49,11 @@ optical background uses layered/transparent input styles so pointer movement and
 clicks pass through its padded shadow region to other processes. The original
 input styles are restored on hide; the foreground controls keep their hit targets.
 
+The shared backdrop also supports the upstream GPU material. Continuous-corner
+pieces retain their exact contour map; the general shader uses circular arcs.
+Bluetooth refresh/debounce and display-change handling remain independent of the
+Control Centre frame clock and its native material.
+
 ## Verification
 
 Run `cargo test --manifest-path rust-teste/Cargo.toml -p wacos-shell` with the
