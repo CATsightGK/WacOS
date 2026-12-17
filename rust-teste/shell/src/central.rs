@@ -261,6 +261,7 @@ impl TransitionFrames {
         if epoch!=self.epoch || !self.preparing || !self.show_commit{return false;}
         self.preparing=false;self.show_commit=false;true
     }
+    fn awaiting_commit(&self)->bool {self.show_commit || self.hide_commit}
     fn closing_frame(&mut self)->Option<usize>{
         if self.hide_commit{return None;}self.hide_commit=true;Some(self.epoch)
     }
@@ -278,6 +279,7 @@ struct C {
     closing: bool,
     close_at: f64,
     transition: TransitionFrames,
+    cleared_scene: isize,
     ink_visible: bool,
     tf_bold: Option<IDWriteTextFormat>,
     tf_small: Option<IDWriteTextFormat>,
@@ -333,6 +335,7 @@ fn c() -> &'static mut C {
         closing: false,
         close_at: 0.0,
         transition: TransitionFrames::default(),
+        cleared_scene: 0,
         ink_visible: true,
         tf_bold: None,
         tf_small: None,
@@ -2015,6 +2018,7 @@ fn paint() {
     if !cs.open && !cs.closing && cs.foto.is_none() {
         return;
     }
+    if cs.transition.awaiting_commit() {return;}
     // Capturas e leituras assíncronas atualizam o estado, mas a entrada/saída
     // visível é pintada só pelo relógio. Evita duas filas de GPU concorrentes.
     if liquid::golden() && !anim::reduce_motion() && cs.foto.is_none()
@@ -2980,7 +2984,14 @@ fn paint_tahoe() {
     }
     if let Some(epoch)=cs.transition.prepared(!optical || cs.electron.active()) {
         reopen_stage("material_ready");
-        backdrop::after_commit_tag(cs.wnd,WM_CC_SHOW_READY,epoch);
+        // A saída já confirmou ambas as camadas transparentes. Na mesma
+        // captura validada, o primeiro quadro continua invisível até o relógio.
+        let cleared=std::mem::take(&mut cs.cleared_scene);
+        let warm=optical && !anim::reduce_motion() && cleared!=0
+            && cleared==backdrop::lumen_scene_identity();
+        if !warm || unsafe{PostMessageW(cs.wnd,WM_CC_SHOW_READY,WPARAM(epoch),LPARAM(0))}.is_err() {
+            backdrop::after_commit_tag(cs.wnd,WM_CC_SHOW_READY,epoch);
+        }
     }
 }
 /// vidro "clear" da Central do macOS 26, medido na tela (seções 52 e 60): 31 % de um cinza 0,29 por cima do desfoque
@@ -4199,14 +4210,15 @@ fn reopen_probe_on()->bool {
 static REOPEN_STAGES:Global<[u64;8]>=Global::new([0;8]);
 fn reopen_stage(stage:&str) {
     if !reopen_probe_on(){return;}
-    let now=unsafe{GetTickCount64()};
+    let now=anim::now().round() as u64;
     let slot=match stage{"toggle_received"=>0,"toggle_accepted"=>1,"material_ready"=>2,"shown"=>3,
-        "hide_begin"=>4,"hide_complete"=>5,"toggle_rejected"=>6,"toggle_done"=>7,_=>return};
+        "hide_begin"=>4,"hide_complete"=>5,"first_frame"=>6,"toggle_done"=>7,_=>return};
     if slot==0{for i in [1,2,3,6,7]{REOPEN_STAGES.get()[i]=0;}}
     REOPEN_STAGES.get()[slot]=now;
 }
 fn hide_now() {
     reopen_stage("hide_begin");
+    c().cleared_scene=0;
     c().transition.cancel();
     let cs = c();
     if cs.closing && std::env::var_os("WACOS_CC_TRACE").is_some(){
@@ -4635,8 +4647,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             knobs |= cs.luz.passo(cs.hover.x, cs.hover.y, ((now - cs.luz_at) / 1000.0) as f32);
             cs.luz_at = now;
             paint();
+            if reopen_probe_on() && cs.open && !cs.transition.preparing && REOPEN_STAGES.get()[6]==0 {
+                reopen_stage("first_frame");
+            }
             if cs.closing && motion().done {
-                if let Some(epoch)=cs.transition.closing_frame() {backdrop::after_commit_tag(h,WM_CC_HIDE_READY,epoch);}
+                if let Some(epoch)=cs.transition.closing_frame() {
+                    if cs.electron.active() && liquid::golden() {
+                        set_ink_visible(false);
+                        backdrop::fade(cs.back,0.0,1.0,0.0,0.0);
+                    }
+                    backdrop::after_commit_tag(h,WM_CC_HIDE_READY,epoch);
+                }
                 ui::frame_clock(h, WM_CC_FRAME, false);
             } else if cs.open && !cs.transition.preparing && motion().done && !knobs && !detail_active() && cs.press.x < 0.0 && press_grow() < 0.001 {
                 ui::frame_clock(h, WM_CC_FRAME, false);
@@ -4653,7 +4674,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_CC_HIDE_READY => {
-            if cs.closing && cs.transition.can_hide(w.0) {hide_now();ui::frame_clock(h,WM_CC_FRAME,false);}
+            if cs.closing && cs.transition.can_hide(w.0) {
+                let cleared=l.0==1 && cs.electron.active() && liquid::golden() && !anim::reduce_motion();
+                hide_now();
+                if cleared {cs.cleared_scene=backdrop::lumen_scene_identity();}
+                ui::frame_clock(h,WM_CC_FRAME,false);
+            }
             return LRESULT(0);
         }
         WM_CC_UPDATE => {
@@ -5196,19 +5222,8 @@ pub fn ilha_foco() {
 pub fn ilha_escuro() {
     set_tema_escuro(!ui::dark());
 }
-pub fn toggle() {
-    reopen_stage("toggle_received");
-    let _m = crate::desempenho::Abrir::new("central");
-    let cs = c();
-    if cs.open {
-        close();
-        return;
-    }
-    // A barra não ativa a própria janela; seu botão já alterna uma única vez.
-    // Aceita outro clique durante a saída sem reaproveitar material em transição.
-    if cs.closing {hide_now();}
-    reopen_stage("toggle_accepted");
-    pega_detail();
+fn refresh_open_state() {
+    let cs=c();
     request_outputs();
     if with_st(|s| s.radio[1] == 1) {
         load_detail(Det::Bt);
@@ -5224,6 +5239,20 @@ pub fn toggle() {
             let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(0), LPARAM(0));
         }
     });
+}
+pub fn toggle() {
+    reopen_stage("toggle_received");
+    let _m = crate::desempenho::Abrir::new("central");
+    let cs = c();
+    if cs.open {
+        close();
+        return;
+    }
+    // A barra não ativa a própria janela; seu botão já alterna uma única vez.
+    // Aceita outro clique durante a saída sem reaproveitar material em transição.
+    if cs.closing {hide_now();}
+    reopen_stage("toggle_accepted");
+    pega_detail();
     // o monitor do ponteiro (o clique na barra dele); só um com barra de menus, senão o principal
     unsafe {
         let mut pt = POINT::default();
@@ -5242,14 +5271,18 @@ pub fn toggle() {
     cs.detail = None;
     cs.editing = false;
     cs.open_at = anim::now();
+    if cs.transition.preparing {ui::frame_clock(cs.wnd, WM_CC_FRAME, true);}
     place();
     paint();
     // O preparo inicial pode alocar texturas. A animação visível começa depois.
     cs.open_at=anim::now();
-    paint();
+    if !cs.transition.show_commit {paint();}
     if !cs.transition.preparing {reveal_panel();}
     ui::frame_clock(cs.wnd, WM_CC_FRAME, true);
     reopen_stage("toggle_done");
+    // Inicia as consultas só depois de enviar o primeiro quadro. As respostas
+    // assíncronas não entram na fila antes da apresentação do material.
+    refresh_open_state();
 }
 /// modo foto: a Central aberta (como no PC: embaixo do ícone da barra, à direita) na tela da foto; `detalhe` abre um
 /// módulo expandido (wifi, bluetooth, foco, tela, som); `editando` mostra o Editar Controles
@@ -5606,6 +5639,24 @@ mod testes_brilho {
         let started=6000.0;
         assert_eq!(frames.elapsed(started,started),0.0);
         assert_eq!(frames.elapsed(started+16.0,started),16.0);
+    }
+    #[test]
+    fn only_freeze_paints_after_submission_and_release_on_cancel() {
+        let mut frames=TransitionFrames::default();
+        frames.begin();
+        assert_eq!(frames.prepared(false),None);
+        assert!(!frames.awaiting_commit());
+        let epoch=frames.prepared(true).unwrap();
+        assert!(frames.awaiting_commit());
+        assert!(!frames.reveal(epoch+1));
+        assert!(frames.awaiting_commit());
+        assert!(frames.reveal(epoch));
+        assert!(!frames.awaiting_commit());
+        let hide=frames.closing_frame().unwrap();
+        assert!(frames.awaiting_commit());
+        frames.cancel();
+        assert!(!frames.awaiting_commit());
+        assert!(!frames.can_hide(hide));
     }
     #[test]
     fn cancelled_open_commit_cannot_reveal_a_later_opening() {

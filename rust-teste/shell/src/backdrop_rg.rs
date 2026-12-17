@@ -1743,7 +1743,7 @@ pub mod rg {
         // Seu foco/posição não muda a cena que precisa ser refletida.
         let mut owner=0u32;GetWindowThreadProcessId(h,Some(&mut owner));
         if !crate::central_desktop_capture::scene_event_matters(&class_of(h),owner==GetCurrentProcessId()){return;}
-        if LIVE_PANEL.load(Ordering::Relaxed)!=0 && rg().desktop.is_some() {
+        if (LIVE_PANEL.load(Ordering::Relaxed)!=0 && rg().desktop.is_some()) || rg().parked.is_some() {
             DESKTOP_DIRTY.store(true,Ordering::SeqCst);
         }
         post_frame(0);
@@ -1836,6 +1836,12 @@ pub mod rg {
         r.busy = true;
         let t0 = crate::anim::now();
         let desktop_dirty=DESKTOP_DIRTY.swap(false,Ordering::SeqCst);
+        if desktop_dirty && r.parked.is_some() {
+            expire_parked();
+            if let Some((scene,_))=&mut r.parked {
+                if scene.refresh_parked().is_err(){r.parked.take();}
+            }
+        }
         if refresh || desktop_dirty {
             if let Some(scene)=&mut r.desktop {
                 if let Err(error)=scene.refresh() {

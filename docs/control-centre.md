@@ -33,6 +33,11 @@ only the complete monitor region. Focus and position events from the already
 excluded local Control Centre windows do not rebuild the native scene. Polling
 also reuses unchanged window layouts; native material does not duplicate the legacy
 background composition, while legacy fallback captures remain available.
+During scene changes a full-size capture can briefly lose the window layer.
+The desktop thumbnail uses alpha 254 so a one-pixel staging read at an opaque
+window interior can detect that gap. The check runs for 100 ms after a scene
+change and holds the last complete frame for up to 50 ms. With no eligible
+window the desktop is accepted immediately.
 Native frames use a separate coalesced wakeup with at most one unacknowledged
 panel update. They retain the selected-rate/battery budget without waiting for
 legacy composition; the menu bar, Dock and fallback retain their own updates.
@@ -115,10 +120,19 @@ display latency. The normal rendering path does not allocate these queries.
 `WACOS_CC_ANIMATION_TRACE=1` records visible transition paint times for repeated
 opening/closing comparisons. It is off by default.
 
+A completed Golden Gate exit commits zero opacity for glass and ink together.
+When that commit succeeds and the same native scene supplies a validated
+frame, opening can reveal the transparent starting pose without waiting for
+another compositor acknowledgment. Cold opens, interrupted exits, reduced
+motion and fallback rendering keep the usual show barrier. Pending commits
+suppress redundant paints. Device queries start after the initial paint attempts.
+
 Rapid reopen keeps a validated native capture for at most two seconds after
 hiding, capped at 30 Hz while hidden and detached from panel redraws. Reuse
-requires unchanged monitor bounds and window/exclusion topology; the latest
-capture surface is validated again before reveal. Expiry, display changes,
+requires unchanged monitor bounds and matching window/exclusion topology.
+When foreground changes settle after dismissal, the parked scene updates
+without extending its lifetime. Reuse then requires a frame newer than the
+update. The latest surface is validated again before reveal. Expiry, display changes,
 GPU recovery and full material cleanup release it. The obsolete 300 ms toggle
 suppression is removed; interrupted exits and queued veil dismissals retain
 the transition epoch checks.

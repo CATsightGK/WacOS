@@ -142,6 +142,10 @@ pub(crate) struct DesktopScene {
     interval: i64,
     started: Instant,
     snapshot: Option<SceneSnapshot>,
+    probe: ID3D11Texture2D,
+    changed: Instant,
+    missing_since: Option<Instant>,
+    parked_generation: Option<u64>,
 }
 
 // A cena só é criada, atualizada e descartada na thread da interface. O callback
@@ -311,7 +315,13 @@ impl DesktopScene {
             };
             let mut texture = None;
             d3d.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let mut probe=None;
+            d3d.CreateTexture2D(&D3D11_TEXTURE2D_DESC {
+                Width:1, Height:1, Usage:D3D11_USAGE_STAGING, BindFlags:0,
+                CPUAccessFlags:D3D11_CPU_ACCESS_READ.0 as u32, ..desc
+            },None,Some(&mut probe))?;
             let mut result = Self {
+                probe:probe.ok_or(Error::from(E_FAIL))?,changed:Instant::now(),missing_since:None,parked_generation:None,
                 window,
                 thumbnail,
                 _wallpaper: wallpaper,
@@ -345,7 +355,7 @@ impl DesktopScene {
     }
 
     fn current_snapshot(&self) -> Result<SceneSnapshot> {
-        let mut snapshot=scene_snapshot()?;
+        let mut snapshot=scene_snapshot(self._wallpaper.is_some())?;
         snapshot.excluded.push(self.window.0);
         snapshot.excluded.sort_unstable_by_key(|h|h.0 as usize);
         snapshot.excluded.dedup();
@@ -364,12 +374,25 @@ impl DesktopScene {
     // Conserva por pouco tempo a captura limpa, sem a montagem nem os avisos
     // do painel fechado. O próximo uso ainda depende da mesma cena validada.
     pub(crate) fn park(&mut self) -> Result<()> {self.set_interval(33)}
+    // A troca de foco pode terminar depois que a Central desaparece.
+    // Atualiza a ordem das janelas sem subir a taxa nem renovar o prazo.
+    pub(crate) fn refresh_parked(&mut self)->Result<()> {
+        if self.update_snapshot(self.current_snapshot()?)? {
+            self.parked_generation=Some(self.latest.lock().unwrap().generation);
+        }
+        Ok(())
+    }
     pub(crate) fn resume(&mut self, monitor:RECT) -> Result<bool> {
         if self.monitor!=monitor || self.snapshot.as_ref()!=Some(&self.current_snapshot()?){return Ok(false);}
+        // Nunca reutiliza a imagem que antecede a troca de janela.
+        if let Some(previous)=self.parked_generation.take() {
+            if self.latest.lock().unwrap().generation==previous {return Ok(false);}
+        }
         self.set_interval(if crate::leve::economia(){33}else{0})?;
         // Revalida a última superfície da pool, inclusive numa mesa parada.
         // Um quadro incompleto não pode reutilizar a cópia anterior ao fechamento.
         self.cursor=CaptureCursor::default();self.started=Instant::now();
+        self.missing_since=None;
         Ok(true)
     }
     pub(crate) fn identity(&self)->isize {self.window.0.0 as isize}
@@ -377,9 +400,12 @@ impl DesktopScene {
     pub(crate) fn refresh(&mut self) -> Result<()> {
         let snapshot=self.current_snapshot()?;
         self.set_interval(if crate::leve::economia(){33}else{0})?;
+        self.update_snapshot(snapshot).map(|_|())
+    }
+    fn update_snapshot(&mut self,snapshot:SceneSnapshot)->Result<bool> {
         // O polling também detecta eventos perdidos, mas uma cena idêntica não
         // deve ser reconstruída a cada 250 ms sobre o papel de parede.
-        if self.snapshot.as_ref()==Some(&snapshot){return Ok(());}
+        if self.snapshot.as_ref()==Some(&snapshot){return Ok(false);}
         let mut source = self.monitor;
         let mut size = SIZE {
             cx: source.right - source.left,
@@ -399,8 +425,9 @@ impl DesktopScene {
             .ok()?;
             self.device.Commit()?;
         }
+        self.changed=Instant::now();
         self.snapshot=Some(snapshot);
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn timing(&self) -> [f64; 4] {
@@ -416,7 +443,9 @@ impl DesktopScene {
         context: &ID3D11DeviceContext,
     ) -> Option<(u64, RECT, ID3D11Texture2D)> {
         let latest = self.latest.lock().unwrap();
-        if self.cursor.examine(latest.generation) {
+        let retry=self.missing_since.is_some_and(|t|t.elapsed().as_millis()>=50)
+            && self.cursor.published!=latest.generation;
+        if self.cursor.examine(latest.generation) || retry {
             let source=(||->Option<(ID3D11Texture2D,bool)> {
                 let frame=latest.frame.as_ref()?;
                 let size=frame.ContentSize().ok()?;
@@ -428,6 +457,18 @@ impl DesktopScene {
                     || desc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count!=1 || desc.SampleDesc.Quality!=0 {return None;}
                 let exact=desc.Width==(self.monitor.right-self.monitor.left) as u32
                     && desc.Height==(self.monitor.bottom-self.monitor.top) as u32 && desc.MipLevels==1 && desc.ArraySize==1;
+                // Durante a atualização do DWM uma superfície de tamanho correto
+                // pode conter só o papel (alfa 254). Verifica um ponto interno de
+                // uma janela opaca apenas na troca, nunca no vídeo estável.
+                if self._wallpaper.is_some() && self.changed.elapsed().as_millis()<100 {
+                    if let Some((x,y))=self.snapshot.as_ref().and_then(|s|s.anchor(self.monitor)) {
+                        let alpha=unsafe{probe_alpha(context,&texture,&self.probe,x,y)};
+                        if alpha.is_some_and(|a|a<255) {
+                            if self.missing_since.get_or_insert_with(Instant::now).elapsed().as_millis()<50 {return None;}
+                        }
+                    }
+                }
+                self.missing_since=None;
                 Some((texture,exact))
             })();
             if let Some((source,exact))=source {
@@ -460,7 +501,11 @@ unsafe fn wallpaper_visual(
     dll: HMODULE,
     monitor: RECT,
 ) -> Result<Option<Thumbnail>> {
-    let Ok(source) = FindWindowW(w!("Progman"), None) else {
+    let Ok(source) = FindWindowW(w!("SequoiaMesa"), None)
+        .ok().filter(|h|IsWindowVisible(*h).as_bool() && {
+            let mut r=RECT::default();
+            GetWindowRect(*h,&mut r).is_ok() && r==monitor
+        }).map(Ok).unwrap_or_else(||FindWindowW(w!("Progman"),None)) else {
         return Ok(None);
     };
     let Some(address) = GetProcAddress(dll, PCSTR(147usize as *const u8)) else {
@@ -488,7 +533,7 @@ unsafe fn wallpaper_visual(
             right: monitor.right - bounds.left,
             bottom: monitor.bottom - bounds.top,
         },
-        opacity: 255,
+        opacity: 254,
         fVisible: TRUE,
         fSourceClientAreaOnly: FALSE,
     };
@@ -526,10 +571,30 @@ impl Drop for DesktopScene {
 
 #[derive(Default,Clone,PartialEq)]
 struct SceneSnapshot {
+    separate_desktop:bool,
     excluded:Vec<HWND>,
     visible:Vec<(isize,RECT,u32)>,
 }
-fn scene_snapshot() -> Result<SceneSnapshot> {
+impl SceneSnapshot {
+    fn anchor(&self,mon:RECT)->Option<(u32,u32)> {
+        self.visible.iter().find_map(|&(_,r,style)|{
+            if style & WS_EX_LAYERED.0!=0 || (style & WS_EX_NOREDIRECTIONBITMAP.0!=0 && style & WS_EX_TOOLWINDOW.0!=0){return None;}
+            let (l,t,r,b)=(r.left.max(mon.left),r.top.max(mon.top),r.right.min(mon.right),r.bottom.min(mon.bottom));
+            if r-l<64 || b-t<64{return None;}
+            Some(((l-mon.left+(r-l)/2) as u32,(t-mon.top+(b-t)/2) as u32))
+        })
+    }
+}
+unsafe fn probe_alpha(ctx:&ID3D11DeviceContext,source:&ID3D11Texture2D,read:&ID3D11Texture2D,x:u32,y:u32)->Option<u8> {
+    let area=D3D11_BOX{left:x,top:y,front:0,right:x+1,bottom:y+1,back:1};
+    ctx.CopySubresourceRegion(read,0,0,0,0,source,0,Some(&area));
+    let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
+    ctx.Map(read,0,D3D11_MAP_READ,0,Some(&mut mapped)).ok()?;
+    let alpha=*(mapped.pData as *const u8).add(3);
+    ctx.Unmap(read,0);
+    Some(alpha)
+}
+fn scene_snapshot(separate_desktop:bool) -> Result<SceneSnapshot> {
     unsafe extern "system" fn window(h: HWND, data: LPARAM) -> BOOL {
         let snapshot = &mut *(data.0 as *mut SceneSnapshot);
         let mut pid = 0;
@@ -543,7 +608,7 @@ fn scene_snapshot() -> Result<SceneSnapshot> {
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
         let mut affinity = 0;
         let protected = GetWindowDisplayAffinity(h, &mut affinity).is_ok() && affinity != 0;
-        if exclude_window(&class, pid == GetCurrentProcessId(), ex, protected) {
+        if (snapshot.separate_desktop && matches!(class.as_str(),"SequoiaMesa"|"Progman"|"WorkerW")) || exclude_window(&class, pid == GetCurrentProcessId(), ex, protected) {
             snapshot.excluded.push(h);
         } else if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
             let mut cloaked=0u32;
@@ -553,7 +618,7 @@ fn scene_snapshot() -> Result<SceneSnapshot> {
         }
         TRUE
     }
-    let mut result=SceneSnapshot::default();
+    let mut result=SceneSnapshot{separate_desktop,..Default::default()};
     unsafe{EnumWindows(Some(window),LPARAM(&mut result as *mut _ as isize))?;}
     Ok(result)
 }
@@ -571,6 +636,16 @@ fn exclude_window(class: &str, own: bool, ex: u32, protected: bool) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn motion_probe_follows_visible_window_and_releases_desktop() {
+        let screen=RECT{left:-800,top:0,right:0,bottom:600};
+        let mut scene=SceneSnapshot::default();
+        scene.visible.push((1,screen,WS_EX_LAYERED.0));
+        scene.visible.push((2,RECT{left:-100,top:100,right:400,bottom:500},0));
+        assert_eq!(scene.anchor(screen),Some((750,300)));
+        scene.visible[1].1.left=10;
+        assert_eq!(scene.anchor(screen),None);
+    }
     #[test]
     fn incomplete_capture_keeps_last_published_generation_and_resumes_without_queue() {
         let mut cursor=CaptureCursor::default();

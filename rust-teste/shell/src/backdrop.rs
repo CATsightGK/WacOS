@@ -1104,13 +1104,12 @@ pub fn after_commit_tag(to: HWND, msg: u32, tag:usize) {
     if let Some(comp) = st().comp.clone() {
         if let Ok(op) = comp.RequestCommitAsync() {
             let t = to.0 as isize;
-            let _ = op.SetCompleted(&comum::windows::Foundation::AsyncActionCompletedHandler::new(move |_, _| {
+            if op.SetCompleted(&comum::windows::Foundation::AsyncActionCompletedHandler::new(move |_, status| {
                 unsafe {
-                    let _ = PostMessageW(HWND(t as *mut std::ffi::c_void), msg, WPARAM(tag), LPARAM(0));
+                    let _ = PostMessageW(HWND(t as *mut std::ffi::c_void), msg, WPARAM(tag), LPARAM((tag!=0 && status==comum::windows::Foundation::AsyncStatus::Completed) as isize));
                 }
                 Ok(())
-            }));
-            return;
+            })).is_ok() {return;}
         }
     }
     unsafe {
