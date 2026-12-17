@@ -25,6 +25,17 @@ budget and the 30 Hz battery-saving limit. GPU textures are copied before captur
 buffers can be recycled. Capture closes off the UI thread. Window movement and
 stacking events update the scene within the same frame budget. Existing latency
 tracing follows the native frame's capture, arrival and GPU-copy timestamps.
+Cold openings wait for a valid native frame before publishing either layer; an
+unavailable native capture selects the fallback once after a bounded warmup.
+An incomplete native frame retains the last published texture and generation; it
+does not select the legacy background for one frame. Valid padded surfaces copy
+only the complete monitor region. Focus and position events from the already
+excluded local Control Centre windows do not rebuild the native scene. Polling
+also reuses unchanged window layouts; native material does not duplicate the legacy
+background composition, while legacy fallback captures remain available.
+Native frames use a separate coalesced wakeup with at most one unacknowledged
+panel update. They retain the selected-rate/battery budget without waiting for
+legacy composition; the menu bar, Dock and fallback retain their own updates.
 
 Optional DWM interfaces are resolved dynamically. Unsupported systems or blank
 captures retain the per-window scene, including known shadow layers with correct
@@ -53,6 +64,18 @@ The shared backdrop also supports the upstream GPU material. Continuous-corner
 pieces retain their exact contour map; the general shader uses circular arcs.
 Bluetooth refresh/debounce and display-change handling remain independent of the
 Control Centre frame clock and its native material.
+
+Wi-Fi, Bluetooth, Focus, Display and Sound expand from the complete source card
+with one 250 ms phase for every edge and content exposure. Their visible clock
+starts after layout and positioning, without an extra zero-progress frame; capture
+notifications do not
+paint between animation ticks. Sound output enumeration runs in a coalesced
+background request and uses the cached list while refreshing. Reduced motion and
+photo rendering retain immediate detail geometry.
+
+The build-70 integration retains synchronous menu-capture readiness, custom accent
+colours, Traditional Chinese translation generation and GPU recovery. Native
+material caches are invalidated when the UI device generation changes.
 
 ## Verification
 
@@ -91,3 +114,15 @@ display latency. The normal rendering path does not allocate these queries.
 
 `WACOS_CC_ANIMATION_TRACE=1` records visible transition paint times for repeated
 opening/closing comparisons. It is off by default.
+
+Rapid reopen keeps a validated native capture for at most two seconds after
+hiding, capped at 30 Hz while hidden and detached from panel redraws. Reuse
+requires unchanged monitor bounds and window/exclusion topology; the latest
+capture surface is validated again before reveal. Expiry, display changes,
+GPU recovery and full material cleanup release it. The obsolete 300 ms toggle
+suppression is removed; interrupted exits and queued veil dismissals retain
+the transition epoch checks.
+
+`WACOS_CC_REOPEN_PROBE=1` enables read-only `ShellCentralProbeState` IPC for
+full-shell timing checks (state, lifecycle timestamps and capture identity).
+It is disabled by default and does not expose captured pixels.

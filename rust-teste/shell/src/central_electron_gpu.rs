@@ -1004,9 +1004,11 @@ impl Renderer {
     }
 }
 
+fn renderer_needs_rebuild(present:bool,built:u32,current:u32)->bool {!present || built!=current}
 #[derive(Default)]
 pub struct Native {
     renderer: Option<Renderer>,
+    device_generation:u32,
     key: String,
     generation: Option<u64>,
     rect: Option<comum::RectF>,
@@ -1027,14 +1029,17 @@ impl Native {
         self.active
     }
     pub fn prepare(&mut self) -> bool {
-        if self.renderer.is_some() {
-            return true;
-        }
+        let current=ui::gpu_geracao();
+        if !renderer_needs_rebuild(self.renderer.is_some(),self.device_generation,current){return true;}
+        // Build 70 recria o dispositivo da interface. Texturas, shaders e bitmaps
+        // do dispositivo antigo não podem ser publicados no novo conteúdo.
+        self.renderer=None;self.key.clear();self.generation=None;self.rect=None;
         let Some(device) = ui::d3d() else {
             return false;
         };
         match Renderer::new(device) {
             Ok(renderer) => {
+                self.device_generation=ui::gpu_geracao();
                 self.renderer = Some(renderer);
                 crate::log!("central GPU: shaders prontos, sem leitura de quadros pela CPU");
                 true
@@ -1049,7 +1054,9 @@ impl Native {
             }
         }
     }
-    pub fn clear(&mut self, back: HWND) {
+    pub fn clear(&mut self, back: HWND) {self.clear_capture(back,false);}
+    pub fn hide(&mut self, back: HWND) {self.clear_capture(back,true);}
+    fn clear_capture(&mut self, back: HWND, keep_warm:bool) {
         if let Some(original)=self.input_style.take() {
             unsafe {
                 use comum::windows::Win32::UI::WindowsAndMessaging::*;
@@ -1058,7 +1065,8 @@ impl Native {
                 SetWindowLongPtrW(back,GWL_EXSTYLE,((current & !mask)|(original & mask)) as isize);
             }
         }
-        crate::backdrop::lumen_live(HWND::default(), 0, None);
+        if keep_warm {crate::backdrop::lumen_suspend();}
+        else {crate::backdrop::lumen_live(HWND::default(), 0, None);}
         crate::backdrop::lumen_content_only(back, false);
         if let Some(dc) =
             crate::backdrop::content_begin(back, self.size.0, self.size.1, self.density.max(0.5))
@@ -1103,7 +1111,7 @@ impl Native {
     ) -> bool {
         use comum::windows::Win32::Graphics::Gdi::*;
         use comum::windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-        if back.0.is_null() || wpx <= 0 || hpx <= 0 || !self.prepare() {
+        if back.0.is_null() || wpx <= 0 || hpx <= 0 || !crate::backdrop::rg::sync_native_device() || !self.prepare() {
             return false;
         }
         let mut wr = RECT::default();
@@ -1127,6 +1135,8 @@ impl Native {
             }
             monitor = info.rcMonitor;
         }
+        // Fora do monitor disponível, preserva o material de reserva em vez de aguardar para sempre.
+        if source.as_ref().is_some_and(|s|s.1.left!=monitor.left || s.1.top!=monitor.top){return false;}
         let pad = (200.0 * dpr).ceil() as i32;
         let bounds = RECT {
             left: (wr.left - pad).max(monitor.left),
@@ -1139,10 +1149,7 @@ impl Native {
             (bounds.bottom - bounds.top).max(0) as u32,
         );
         crate::backdrop::lumen_live(notify, message, Some(bounds));
-        if source
-            .as_ref()
-            .is_some_and(|s| s.1.left == monitor.left && s.1.top == monitor.top)
-            && !crate::backdrop::lumen_prepare_region(bounds)
+        if !crate::backdrop::lumen_prepare_region(bounds)
         {
             // A montagem já está ocupada: aguarda o aviso do próximo quadro,
             // sem revelar o material antigo ou amostrar pixels não preparados.
@@ -1154,6 +1161,9 @@ impl Native {
             .as_ref()
             .filter(|s| s.1.left == monitor.left && s.1.top == monitor.top);
         let generation = live.map_or(0, |s| s.0);
+        if self.active && self.generation.is_some_and(|old|(old>>63)!=(generation>>63)) {
+            crate::log!("central fonte: troca de captura nativa={} geração={}",generation>>63!=0,generation);
+        }
         if !self.active && std::env::var_os("WACOS_CC_TRACE").is_some() {
             let visible =
                 unsafe { comum::windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(back) }
@@ -1324,6 +1334,14 @@ impl Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_renderer_cache_rebuilds_after_ui_device_recovery() {
+        assert!(renderer_needs_rebuild(false,0,0));
+        assert!(!renderer_needs_rebuild(true,0,0));
+        assert!(renderer_needs_rebuild(true,0,1));
+        assert!(!renderer_needs_rebuild(true,1,1));
+        assert!(renderer_needs_rebuild(true,u32::MAX,0));
+    }
     #[test]
     fn central_gpu_shader_layout_and_kernels() {
         assert_eq!(size_of::<optics::GpuSurface>(), 112);

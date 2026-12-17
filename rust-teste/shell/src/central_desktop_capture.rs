@@ -107,6 +107,21 @@ fn trace_latency() -> bool {
     *ON.get_or_init(|| std::env::var_os("WACOS_CC_LATENCY").is_some())
 }
 
+// Um quadro novo pode chegar sem uma superfície completa durante uma troca do DWM.
+// O cursor examinado anda, mas o publicado só muda depois de uma cópia válida.
+#[derive(Default)]
+struct CaptureCursor {examined:u64,published:u64}
+impl CaptureCursor {
+    fn examine(&mut self,generation:u64)->bool {
+        if generation==self.examined{return false;}self.examined=generation;true
+    }
+    fn publish(&mut self,generation:u64){self.published=generation;}
+}
+fn valid_extent(content:(i32,i32),texture:(u32,u32),expected:(i32,i32))->bool {
+    expected.0>0 && expected.1>0 && content==expected
+        && texture.0>=expected.0 as u32 && texture.1>=expected.1 as u32
+}
+pub(crate) fn scene_event_matters(class:&str,own:bool)->bool {!(own && class.starts_with("ShellCentral"))}
 pub(crate) struct DesktopScene {
     window: Window,
     thumbnail: Thumbnail,
@@ -122,10 +137,11 @@ pub(crate) struct DesktopScene {
     latest: Arc<Mutex<Latest>>,
     monitor: RECT,
     texture: ID3D11Texture2D,
-    generation: u64,
+    cursor: CaptureCursor,
     timing: [f64; 4],
     interval: i64,
     started: Instant,
+    snapshot: Option<SceneSnapshot>,
 }
 
 // A cena só é criada, atualizada e descartada na thread da interface. O callback
@@ -310,10 +326,11 @@ impl DesktopScene {
                 latest,
                 monitor,
                 texture: texture.ok_or(Error::from(E_FAIL))?,
-                generation: 0,
+                cursor: CaptureCursor::default(),
                 timing: [0.0; 4],
                 interval,
                 started: Instant::now(),
+                snapshot: None,
             };
             result.refresh()?;
             let _ = ShowWindow(result.window.0, SW_SHOWNOACTIVATE);
@@ -327,22 +344,42 @@ impl DesktopScene {
         }
     }
 
-    pub(crate) fn refresh(&mut self) -> Result<()> {
-        let mut exclusions = exclusions();
-        exclusions.push(self.window.0);
-        exclusions.sort_unstable_by_key(|h| h.0 as usize);
-        exclusions.dedup();
-        let interval = if crate::leve::economia() { 33 } else { 0 };
-        if self.interval != interval {
-            self.session
-                .as_ref()
-                .ok_or(Error::from(E_FAIL))?
-                .SetMinUpdateInterval(TimeSpan {
-                    Duration: interval * 10_000,
-                })?;
-            self.interval = interval;
+    fn current_snapshot(&self) -> Result<SceneSnapshot> {
+        let mut snapshot=scene_snapshot()?;
+        snapshot.excluded.push(self.window.0);
+        snapshot.excluded.sort_unstable_by_key(|h|h.0 as usize);
+        snapshot.excluded.dedup();
+        Ok(snapshot)
+    }
+
+    fn set_interval(&mut self, interval:i64) -> Result<()> {
+        if self.interval!=interval {
+            self.session.as_ref().ok_or(Error::from(E_FAIL))?
+                .SetMinUpdateInterval(TimeSpan{Duration:interval*10_000})?;
+            self.interval=interval;
         }
-        // Mesmo conjunto de exclusões: posições, ordem e janelas normais podem ter mudado.
+        Ok(())
+    }
+
+    // Conserva por pouco tempo a captura limpa, sem a montagem nem os avisos
+    // do painel fechado. O próximo uso ainda depende da mesma cena validada.
+    pub(crate) fn park(&mut self) -> Result<()> {self.set_interval(33)}
+    pub(crate) fn resume(&mut self, monitor:RECT) -> Result<bool> {
+        if self.monitor!=monitor || self.snapshot.as_ref()!=Some(&self.current_snapshot()?){return Ok(false);}
+        self.set_interval(if crate::leve::economia(){33}else{0})?;
+        // Revalida a última superfície da pool, inclusive numa mesa parada.
+        // Um quadro incompleto não pode reutilizar a cópia anterior ao fechamento.
+        self.cursor=CaptureCursor::default();self.started=Instant::now();
+        Ok(true)
+    }
+    pub(crate) fn identity(&self)->isize {self.window.0.0 as isize}
+
+    pub(crate) fn refresh(&mut self) -> Result<()> {
+        let snapshot=self.current_snapshot()?;
+        self.set_interval(if crate::leve::economia(){33}else{0})?;
+        // O polling também detecta eventos perdidos, mas uma cena idêntica não
+        // deve ser reconstruída a cada 250 ms sobre o papel de parede.
+        if self.snapshot.as_ref()==Some(&snapshot){return Ok(());}
         let mut source = self.monitor;
         let mut size = SIZE {
             cx: source.right - source.left,
@@ -353,8 +390,8 @@ impl DesktopScene {
                 self.thumbnail.0,
                 std::ptr::null(),
                 0,
-                exclusions.as_ptr(),
-                exclusions.len() as u32,
+                snapshot.excluded.as_ptr(),
+                snapshot.excluded.len() as u32,
                 &mut source,
                 &mut size,
                 1,
@@ -362,6 +399,7 @@ impl DesktopScene {
             .ok()?;
             self.device.Commit()?;
         }
+        self.snapshot=Some(snapshot);
         Ok(())
     }
 
@@ -378,39 +416,38 @@ impl DesktopScene {
         context: &ID3D11DeviceContext,
     ) -> Option<(u64, RECT, ID3D11Texture2D)> {
         let latest = self.latest.lock().unwrap();
-        if latest.generation != self.generation {
-            let frame = latest.frame.as_ref()?;
-            let size = frame.ContentSize().ok()?;
-            if size.Width != self.monitor.right - self.monitor.left
-                || size.Height != self.monitor.bottom - self.monitor.top
-            {
-                return None;
+        if self.cursor.examine(latest.generation) {
+            let source=(||->Option<(ID3D11Texture2D,bool)> {
+                let frame=latest.frame.as_ref()?;
+                let size=frame.ContentSize().ok()?;
+                let access:IDirect3DDxgiInterfaceAccess=frame.Surface().ok()?.cast().ok()?;
+                let texture:ID3D11Texture2D=unsafe{access.GetInterface().ok()?};
+                let mut desc=D3D11_TEXTURE2D_DESC::default();unsafe{texture.GetDesc(&mut desc);}
+                if !valid_extent((size.Width,size.Height),(desc.Width,desc.Height),
+                    (self.monitor.right-self.monitor.left,self.monitor.bottom-self.monitor.top))
+                    || desc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count!=1 || desc.SampleDesc.Quality!=0 {return None;}
+                let exact=desc.Width==(self.monitor.right-self.monitor.left) as u32
+                    && desc.Height==(self.monitor.bottom-self.monitor.top) as u32 && desc.MipLevels==1 && desc.ArraySize==1;
+                Some((texture,exact))
+            })();
+            if let Some((source,exact))=source {
+                // Copia sob a trava: a pool não pode reciclar o quadro enquanto é lido.
+                let begin=if trace_latency(){crate::anim::now()}else{0.0};
+                let region=D3D11_BOX{left:0,top:0,front:0,
+                    right:(self.monitor.right-self.monitor.left) as u32,
+                    bottom:(self.monitor.bottom-self.monitor.top) as u32,back:1};
+                unsafe{if exact{context.CopyResource(&self.texture,&source);}
+                    else{context.CopySubresourceRegion(&self.texture,0,0,0,0,&source,0,Some(&region));}}
+                self.cursor.publish(latest.generation);
+                self.timing=[latest.timing[0],latest.timing[1],begin,
+                    if trace_latency(){crate::anim::now()}else{0.0}];
+            } else if trace_latency() {
+                crate::log!("central cena DWM: quadro incompleto ignorado, mantido={}",self.cursor.published);
             }
-            let access: IDirect3DDxgiInterfaceAccess = frame.Surface().ok()?.cast().ok()?;
-            let source: ID3D11Texture2D = unsafe { access.GetInterface().ok()? };
-            // A textura da pool pode ser reciclada assim que o quadro é solto.
-            // Copia na GPU sob a trava, para o shader nunca ler um quadro reutilizado.
-            let begin = if trace_latency() {
-                crate::anim::now()
-            } else {
-                0.0
-            };
-            unsafe {
-                context.CopyResource(&self.texture, &source);
-            }
-            self.generation = latest.generation;
-            self.timing = [
-                latest.timing[0],
-                latest.timing[1],
-                begin,
-                if trace_latency() {
-                    crate::anim::now()
-                } else {
-                    0.0
-                },
-            ];
         }
-        (self.generation != 0).then(|| (self.generation, self.monitor, self.texture.clone()))
+        // Nunca troca uma cena nativa válida pelo papel da montagem de reserva
+        // só porque o próximo quadro ainda não pode ser copiado.
+        (self.cursor.published!=0).then(||(self.cursor.published,self.monitor,self.texture.clone()))
     }
 }
 
@@ -487,9 +524,14 @@ impl Drop for DesktopScene {
     }
 }
 
-fn exclusions() -> Vec<HWND> {
+#[derive(Default,Clone,PartialEq)]
+struct SceneSnapshot {
+    excluded:Vec<HWND>,
+    visible:Vec<(isize,RECT,u32)>,
+}
+fn scene_snapshot() -> Result<SceneSnapshot> {
     unsafe extern "system" fn window(h: HWND, data: LPARAM) -> BOOL {
-        let list = &mut *(data.0 as *mut Vec<HWND>);
+        let snapshot = &mut *(data.0 as *mut SceneSnapshot);
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
         // A Central e seu fundo entram na exclusão ainda escondidos: o primeiro
@@ -502,15 +544,18 @@ fn exclusions() -> Vec<HWND> {
         let mut affinity = 0;
         let protected = GetWindowDisplayAffinity(h, &mut affinity).is_ok() && affinity != 0;
         if exclude_window(&class, pid == GetCurrentProcessId(), ex, protected) {
-            list.push(h);
+            snapshot.excluded.push(h);
+        } else if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
+            let mut cloaked=0u32;
+            let _=DwmGetWindowAttribute(h,DWMWA_CLOAKED,&mut cloaked as *mut _ as _,4);
+            let mut rect=RECT::default();
+            if cloaked==0 && GetWindowRect(h,&mut rect).is_ok(){snapshot.visible.push((h.0 as isize,rect,ex));}
         }
         TRUE
     }
-    let mut result = Vec::new();
-    unsafe {
-        let _ = EnumWindows(Some(window), LPARAM(&mut result as *mut _ as isize));
-    }
-    result
+    let mut result=SceneSnapshot::default();
+    unsafe{EnumWindows(Some(window),LPARAM(&mut result as *mut _ as isize))?;}
+    Ok(result)
 }
 
 fn exclude_window(class: &str, own: bool, ex: u32, protected: bool) -> bool {
@@ -526,6 +571,38 @@ fn exclude_window(class: &str, own: bool, ex: u32, protected: bool) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn incomplete_capture_keeps_last_published_generation_and_resumes_without_queue() {
+        let mut cursor=CaptureCursor::default();
+        assert_eq!(cursor.published,0);
+        assert!(cursor.examine(10));cursor.publish(10);
+        for rejected in [11,12,15] {
+            assert!(cursor.examine(rejected));assert_eq!(cursor.published,10);
+            assert!(!cursor.examine(rejected));
+        }
+        assert!(cursor.examine(20));cursor.publish(20);assert_eq!(cursor.published,20);
+    }
+    #[test]
+    fn capture_copy_requires_full_content_and_allows_padded_texture_extent() {
+        let expected=(3840,2160);
+        assert!(valid_extent(expected,(3840,2160),expected));
+        for content in [(0,0),(3840,0),(1920,1080),(3840,2159)] {
+            assert!(!valid_extent(content,(3840,2160),expected));
+        }
+        assert!(valid_extent(expected,(3840,2176),expected));
+        assert!(!valid_extent(expected,(1920,1080),expected));
+        assert!(!valid_extent((0,0),(0,0),(0,0)));
+    }
+    #[test]
+    fn excluded_control_centre_events_do_not_rebuild_window_scene() {
+        for class in ["ShellCentral","ShellCentralFundo","ShellCentralVeu","ShellCentralCena"] {
+            assert!(!scene_event_matters(class,true));
+            assert!(scene_event_matters(class,false));
+        }
+        for class in ["Chrome_WidgetWin_1","ShellSombra","MacJanelaSombra","SequoiaMesa"] {
+            assert!(scene_event_matters(class,true));
+        }
+    }
     #[test]
     fn scene_keeps_both_shadow_classes_and_opaque_apps() {
         let styles = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;

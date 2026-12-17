@@ -4,7 +4,8 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const LINGUAS: [&str; 13] = ["en", "es", "fr", "de", "it", "ja", "zh", "ko", "ru", "pl", "tr", "vi", "ar"];
+// "zh_tw" (com _): o nome da constante gerada é T_ZH_TW; o código do idioma= é "zh-tw" (idioma.rs)
+const LINGUAS: [&str; 14] = ["en", "es", "fr", "de", "it", "ja", "zh", "ko", "ru", "pl", "tr", "vi", "ar", "zh_tw"];
 
 /// Lê um literal L"..." do C a partir de `i` (aponta para o L). Devolve (texto, posição depois das aspas).
 fn literal(b: &[char], mut i: usize) -> (String, usize) {
@@ -102,14 +103,14 @@ fn main() {
     for l in LINGUAS {
         let p = raiz.join(format!("idioma_{l}.inc"));
         println!("cargo:rerun-if-changed={}", p.display());
-        // O árabe só tem dicionário na edição Rust. Os demais idiomas ainda
+        // Árabe e chinês tradicional têm base só na edição Rust. Os demais idiomas ainda
         // exigem a base do C++; não esconder um arquivo ausente/corrompido.
         let pasta = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("idioma");
         let t = match std::fs::read_to_string(&p) {
             Ok(t) => t,
-            Err(e) if l == "ar" && e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::read_to_string(pasta.join("idioma_ar.inc"))
-                    .expect("dicionário árabe da edição Rust")
+            Err(e) if matches!(l,"ar"|"zh_tw") && e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::read_to_string(pasta.join(format!("idioma_{l}.inc")))
+                    .expect("dicionário da edição Rust")
             }
             Err(e) => panic!("não foi possível ler {}: {e}", p.display()),
         };
