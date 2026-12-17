@@ -76,6 +76,49 @@ static LAST_WORK: Global<Vec<(isize, RECT)>> = Global::new(Vec::new());
 static SESSION_REFRESH_UNTIL: AtomicU32 = AtomicU32::new(0);
 static HIDDEN_BARS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static WM_SHELLHOOK: AtomicU32 = AtomicU32::new(0);
+#[derive(Default)]
+struct WorkAreaRetry {
+    target: Option<RECT>,
+    last_at: Option<u32>,
+    repeated: u32,
+    paused_until: u32,
+}
+static WORK_AREA_RETRY: Mutex<WorkAreaRetry> = Mutex::new(WorkAreaRetry {
+    target: None,
+    last_at: None,
+    repeated: 0,
+    paused_until: 0,
+});
+fn register_work_area_retry(state: &mut WorkAreaRetry, now: u32, target: RECT) -> bool {
+    const REPEAT_WINDOW_MS: u32 = 10_000;
+    const PAUSE_MS: u32 = 30_000;
+    if state.paused_until != 0 && state.paused_until.wrapping_sub(now) as i32 > 0 {
+        if state.target == Some(target) {
+            return false;
+        }
+        *state = WorkAreaRetry::default();
+    }
+    if state.paused_until != 0 {
+        *state = WorkAreaRetry::default();
+    }
+    if state.target == Some(target) && state.last_at.is_some_and(|last| now.wrapping_sub(last) <= REPEAT_WINDOW_MS) {
+        state.repeated += 1;
+    } else {
+        state.target = Some(target);
+        state.repeated = 1;
+    }
+    state.last_at = Some(now);
+    if state.repeated < 3 {
+        return true;
+    }
+    state.paused_until = now.wrapping_add(PAUSE_MS);
+    state.repeated = 0;
+    log!("área de trabalho: outro componente está revertendo a mesma faixa; pausando correções por {} s para evitar reposicionar janelas repetidamente", PAUSE_MS / 1000);
+    false
+}
+fn work_area_retry_allowed(now: u32, target: RECT) -> bool {
+    register_work_area_retry(&mut WORK_AREA_RETRY.lock().unwrap(), now, target)
+}
 // estado do gancho do teclado (só a thread do gancho mexe)
 static ALT_TAB: AtomicBool = AtomicBool::new(false);
 /// o Alt+Tab deste aperto do Alt ficou com o seletor do Windows
@@ -1464,8 +1507,15 @@ fn ocultar_automatico_off() {
     if shell::foto() {
         return;
     }
+    static TENTOU: AtomicBool = AtomicBool::new(false);
+    if TENTOU.load(Ordering::Acquire) {
+        return; // não disputa o estado com o Explorador a cada WM_SETTINGCHANGE
+    }
     let st = estado_da_barra(false, 0);
     if st & ABS_AUTOHIDE as usize == 0 {
+        return;
+    }
+    if TENTOU.swap(true, Ordering::AcqRel) {
         return;
     }
     if shell::setting("barra_windows_ocultar_antes", "").is_empty() {
@@ -1713,11 +1763,16 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         want
     }
 }
-pub fn apply_work_area() {
+pub fn apply_work_area() -> bool {
     if QUITTING.load(Ordering::Relaxed) || shell::foto() {
-        return;
+        return false;
     }
-    let mut changed = false;
+    struct ApplyState {
+        changed: bool,
+        retry_checked: bool,
+        retry_allowed: bool,
+    }
+    let mut state = ApplyState { changed: false, retry_checked: false, retry_allowed: false };
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(hm, &mut mi).as_bool() {
@@ -1732,6 +1787,14 @@ pub fn apply_work_area() {
             }
             return TRUE;
         }
+        let state = &mut *(l.0 as *mut ApplyState);
+        if !state.retry_checked {
+            state.retry_allowed = work_area_retry_allowed(GetTickCount(), want);
+            state.retry_checked = true;
+        }
+        if !state.retry_allowed {
+            return TRUE;
+        }
         log!("área de trabalho estava {},{}-{},{}; agora {},{}-{},{}", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
         // sem SPIF_SENDCHANGE: o aviso geral fazia o Explorador recalcular e desfazer
         let ok = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut want as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -1739,15 +1802,15 @@ pub fn apply_work_area() {
             if stable {
                 remember_work(hm, want);
             }
-            *(l.0 as *mut bool) = true;
+            state.changed = true;
         }
         TRUE
     }
     unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut changed as *mut _ as isize));
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut state as *mut _ as isize));
     }
-    if !changed {
-        return;
+    if !state.changed {
+        return false;
     }
     // avisa só as janelas dos apps: o DefWindowProc reencaixa as maximizadas na área nova
     unsafe extern "system" fn cb2(h: HWND, _: LPARAM) -> BOOL {
@@ -1766,6 +1829,7 @@ pub fn apply_work_area() {
     unsafe {
         let _ = EnumWindows(Some(cb2), LPARAM(0));
     }
+    true
 }
 fn restore() {
     if QUITTING.swap(true, Ordering::Relaxed) {
@@ -2515,8 +2579,8 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         crate::limites::reconferir_todas();
     }
     if m == WM_SETTINGCHANGE && w_.0 == SPI_SETWORKAREA.0 as usize && !QUITTING.load(Ordering::Relaxed) {
-        // outro programa devolveu a área de trabalho para a tela inteira: reaplica a nossa NA HORA (issue #1), no
-        // máximo 8 por segundo; a briga (3 ou mais em 1 s) desliga o ocultar automático da barra do Windows (issue #62)
+        // outro programa devolveu a área de trabalho para a tela inteira: corrige uma vez por segundo no máximo;
+        // o timer periódico também recupera o estado quando o Explorer ainda está atualizando a barra
         static WIN: AtomicU32 = AtomicU32::new(0);
         static N: AtomicI32 = AtomicI32::new(0);
         let now = GetTickCount();
@@ -2525,9 +2589,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             N.store(0, Ordering::Relaxed);
         }
         let n = N.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 8 {
-            apply_work_area();
-            crate::limites::reconferir_todas(); // as janelas que o Windows pôs debaixo da barra nessa hora voltam
+        if n == 1 {
+            if apply_work_area() {
+                crate::limites::reconferir_todas(); // só reinicia as correções quando a área realmente mudou
+            }
         }
         if n == 3 {
             ocultar_automatico_off();
@@ -3405,6 +3470,27 @@ pub fn rodar(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::key_thread_needed;
+
+    #[test]
+    fn work_area_retries_pause_only_after_repeated_reversions() {
+        let mut state = super::WorkAreaRetry::default();
+        let target = super::RECT { left: 0, top: 45, right: 2560, bottom: 1496 };
+        assert!(super::register_work_area_retry(&mut state, 1_000, target));
+        assert!(super::register_work_area_retry(&mut state, 2_000, target));
+        assert!(!super::register_work_area_retry(&mut state, 3_000, target));
+        assert!(!super::register_work_area_retry(&mut state, 10_000, target));
+        assert!(super::register_work_area_retry(&mut state, 33_000, target));
+    }
+
+    #[test]
+    fn work_area_retry_starts_a_new_streak_for_a_new_target_and_wraps_ticks() {
+        let mut state = super::WorkAreaRetry::default();
+        let first = super::RECT { left: 0, top: 45, right: 2560, bottom: 1496 };
+        let second = super::RECT { left: 0, top: 50, right: 2560, bottom: 1496 };
+        assert!(super::register_work_area_retry(&mut state, u32::MAX - 1_000, first));
+        assert!(super::register_work_area_retry(&mut state, 500, first));
+        assert!(super::register_work_area_retry(&mut state, 1_000, second));
+    }
 
     #[test]
     fn refresh_deadline_covers_the_first_tick_and_wraparound() {

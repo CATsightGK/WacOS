@@ -752,6 +752,14 @@ fn paint() {
 // ---------------------------------------------------------------------------
 // entrada
 fn update_band(view_pt: Ponto) {
+    let now = std::time::Instant::now();
+    if BAND_UPDATE_AT.get().is_some_and(|last| now.duration_since(last).as_millis() < 8) {
+        return;
+    }
+    *BAND_UPDATE_AT.get() = Some(now);
+    update_band_now(view_pt);
+}
+fn update_band_now(view_pt: Ponto) {
     let c = content_rect();
     s().band_end = pt(view_pt.x.clamp(c.left, c.right), view_pt.y - c.top + s().scroll);
     let (a, e) = (s().band_start, s().band_end);
@@ -770,6 +778,21 @@ fn update_band(view_pt: Ponto) {
         };
     }
     invalidate();
+}
+/// Distância percorrida em cada tick de 16 ms. A faixa ampla e a aceleração quadrática
+/// permitem iniciar a rolagem junto à borda e ganhar velocidade ao empurrar o cursor.
+fn band_autoscroll_delta(y: f32, top: f32, bottom: f32) -> f32 {
+    const EDGE: f32 = 48.0;
+    const MAX_PER_TICK: f32 = 14.0;
+    if y < top + EDGE {
+        let t = ((top + EDGE - y) / EDGE).clamp(0.0, 1.0);
+        -MAX_PER_TICK * t * t
+    } else if y > bottom - EDGE {
+        let t = ((y - (bottom - EDGE)) / EDGE).clamp(0.0, 1.0);
+        MAX_PER_TICK * t * t
+    } else {
+        0.0
+    }
 }
 /// rolagem animada (roda com "dentes"): anda a cada quadro, pelo tempo real
 fn step_scroll() -> bool {
@@ -1678,6 +1701,7 @@ static COL_SCROLL_DRAG: Global<Option<f32>> = Global::new(None);
 static COL_DRAG: Global<(bool, f32, f32)> = Global::new((false, 0.0, 0.0));
 /// lista: o botão desceu no espaço vazio de uma linha (fora do ícone e do nome); arrastando, vira retângulo de seleção
 static PRESS_BAND: Global<bool> = Global::new(false);
+static BAND_UPDATE_AT: Global<Option<std::time::Instant>> = Global::new(None);
 /// lista: o ponto (tela, em DIP) está no ícone ou no texto do nome do item i (o que arrasta o item, como no Mac)
 fn no_icone_ou_nome(i: usize, p: Ponto) -> bool {
     let icone = to_view(inflate(icon_doc(i), 2.0));
@@ -1780,6 +1804,7 @@ unsafe fn on_mouse_move(h: HWND, w: WPARAM, l: LPARAM) {
                 s().band_mods = 0;
                 s().band_base = vec![false; s().items.len()];
                 s().drag = Drag::Band;
+                *BAND_UPDATE_AT.get() = None;
                 update_band(p);
             } else {
                 drop::start_drag_out();
@@ -1788,8 +1813,8 @@ unsafe fn on_mouse_move(h: HWND, w: WPARAM, l: LPARAM) {
     } else if s().drag == Drag::Band {
         update_band(p);
         let c = content_rect();
-        if p.y < c.top + 12.0 || p.y > c.bottom - 12.0 {
-            set_timer(T_AUTOSCROLL, 30);
+        if p.y < c.top + 48.0 || p.y > c.bottom - 48.0 {
+            set_timer(T_AUTOSCROLL, 16);
         } else {
             kill_timer(T_AUTOSCROLL);
         }
@@ -2043,12 +2068,16 @@ unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
         s().band_start = pt(p.x, p.y - c.top + s().scroll);
         s().band_end = s().band_start;
         s().drag = Drag::Band;
+        *BAND_UPDATE_AT.get() = None;
     }
     SetCapture(h);
     invalidate();
 }
 unsafe fn on_lbutton_up(h: HWND, w: WPARAM, l: LPARAM) {
     let p = to_dip(l);
+    if s().drag == Drag::Band {
+        update_band_now(p);
+    }
     if s().press_light >= 0 {
         let k = s().press_light;
         s().press_light = -1;
@@ -2264,12 +2293,15 @@ unsafe fn on_timer(h: HWND, id: usize) {
             invalidate();
         }
         T_AUTOSCROLL => {
+            if s().drag != Drag::Band {
+                let _ = KillTimer(h, T_AUTOSCROLL);
+                return;
+            }
             let p = cursor_dip();
             let cr = content_rect();
-            if p.y < cr.top + 12.0 {
-                scroll_by(-14.0, false);
-            } else if p.y > cr.bottom - 12.0 {
-                scroll_by(14.0, false);
+            let delta = band_autoscroll_delta(p.y, cr.top, cr.bottom);
+            if delta != 0.0 {
+                scroll_by(delta, false);
             }
             update_band(p);
         }
@@ -3168,3 +3200,23 @@ fn main() {
 }
 fn drop_ole(_d: IDropTarget) {}
 fn _uso(_: &COPYDATASTRUCT) {}
+
+#[cfg(test)]
+mod band_autoscroll_tests {
+    use super::band_autoscroll_delta;
+
+    #[test]
+    fn autoscroll_accelerates_toward_both_edges_and_stops_in_the_middle() {
+        assert_eq!(band_autoscroll_delta(300.0, 100.0, 500.0), 0.0);
+        assert_eq!(band_autoscroll_delta(152.0, 100.0, 500.0), 0.0);
+        assert_eq!(band_autoscroll_delta(100.0, 100.0, 500.0), -14.0);
+        assert_eq!(band_autoscroll_delta(500.0, 100.0, 500.0), 14.0);
+        let slow_up = band_autoscroll_delta(128.0, 100.0, 500.0);
+        let fast_up = band_autoscroll_delta(112.0, 100.0, 500.0);
+        let slow_down = band_autoscroll_delta(472.0, 100.0, 500.0);
+        let fast_down = band_autoscroll_delta(488.0, 100.0, 500.0);
+        assert!(slow_up < 0.0 && fast_up < slow_up);
+        assert!(slow_down > 0.0 && fast_down > slow_down);
+        assert_eq!(fast_up.abs(), fast_down.abs());
+    }
+}

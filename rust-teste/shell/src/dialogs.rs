@@ -437,6 +437,7 @@ fn same_folder(a: &str, b: &str) -> bool {
 struct Request {
     dlg: isize,
     owner: isize,
+    process_path: String,
     /// 0 abrir, 1 salvar, 2 pasta
     mode: i32,
     types: Vec<(String, String)>,
@@ -444,8 +445,36 @@ struct Request {
     name: String,
     folder: String,
 }
+fn process_path(hwnd: HWND) -> String {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        let Ok(proc_) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let image = if QueryFullProcessImageNameW(proc_, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).is_ok() {
+            String::from_utf16_lossy(&path[..len as usize])
+        } else {
+            String::new()
+        };
+        let _ = CloseHandle(proc_);
+        image
+    }
+}
+fn requires_save_folder_navigation(process_path: &str) -> bool {
+    let path = process_path.replace('/', "\\").to_ascii_lowercase();
+    path.contains("\\adobe\\") || path.ends_with("\\figma.exe")
+}
 fn read(dlg: HWND) -> Request {
-    let mut r = Request { dlg: hk(dlg), owner: hk(unsafe { GetWindow(dlg, GW_OWNER).unwrap_or_default() }), mode: 0, types: Vec::new(), ty: 0, name: String::new(), folder: String::new() };
+    // A leitura é executada em uma thread de trabalho. Limita cada mensagem enviada ao app
+    // que abriu o diálogo para que um controle ocupado não prenda essa thread por muito tempo.
+    TEXT_MS.with(|t| t.set(120));
+    let mut r = Request { dlg: hk(dlg), owner: hk(unsafe { GetWindow(dlg, GW_OWNER).unwrap_or_default() }), process_path: process_path(dlg), mode: 0, types: Vec::new(), ty: 0, name: String::new(), folder: String::new() };
     let ok = text(dlg_item(dlg, IDOK_)).to_lowercase();
     let combo = type_combo(dlg);
     // o texto do OK no idioma do Windows (em coreano a janela de Salvar abria o Finder em modo Abrir)
@@ -467,7 +496,12 @@ fn read(dlg: HWND) -> Request {
             }
         };
         let n = cb(CB_GETCOUNT, 0, 0);
+        let limite = unsafe { GetTickCount64() } + 1800;
         for i in 0..n.clamp(0, 64) as usize {
+            if unsafe { GetTickCount64() } >= limite {
+                log!("diálogo: leitura dos filtros interrompida pelo limite de tempo");
+                break;
+            }
             let len = cb(CB_GETLBTEXTLEN, i, 0);
             if !(0..511).contains(&len) {
                 continue;
@@ -582,12 +616,16 @@ fn finish(r: &Request, paths: &[String], ty: i32) {
         if ja_nela {
             value = file_name(&paths[0]).to_string();
         }
-        if !dir.is_empty() && !ja_nela && entra_pela_barra(dlg, &dir) {
+        let navegar_pasta = requires_save_folder_navigation(&r.process_path);
+        if !navegar_pasta && !dir.is_empty() && !ja_nela {
+            log!("  {}: vai usar o caminho completo sem trocar a pasta do diálogo", file_name(&r.process_path));
+        }
+        if !dir.is_empty() && !ja_nela && navegar_pasta && entra_pela_barra(dlg, &dir) {
             log!("  original na pasta escolhida pela barra de endereço");
             value = file_name(&paths[0]).to_string();
             ja_nela = true;
         }
-        if !dir.is_empty() && !ja_nela {
+        if !dir.is_empty() && !ja_nela && navegar_pasta {
             poe_texto(dlg, edit, &dir);
             send_ok(dlg);
             let mut entrou = false;
@@ -706,6 +744,22 @@ fn finish(r: &Request, paths: &[String], ty: i32) {
         }
         log!("  aviso da original trazido para a tela");
         break;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::requires_save_folder_navigation;
+
+    #[test]
+    fn normal_apps_use_full_path_without_folder_navigation() {
+        assert!(!requires_save_folder_navigation(r"D:\Sibelius\Sibelius.exe"));
+        assert!(!requires_save_folder_navigation(r"C:\Program Files\LibreOffice\program\soffice.exe"));
+    }
+
+    #[test]
+    fn known_apps_that_require_folder_navigation_keep_it() {
+        assert!(requires_save_folder_navigation(r"C:\Program Files\Adobe\Adobe Photoshop 2025\Photoshop.exe"));
+        assert!(requires_save_folder_navigation(r"C:\Users\me\AppData\Local\Figma\Figma.exe"));
     }
 }
 /// o programa aceita vários arquivos? A lista de itens da original diz (SelectionPattern)
@@ -1019,7 +1073,6 @@ unsafe extern "system" fn on_dialog(_: HWINEVENTHOOK, ev: u32, hwnd: HWND, obj: 
     if !shared(|s| s.busy.insert(k)) {
         return;
     }
-    let r = read(hwnd);
     mark(hwnd, true); // a barra do Mac do programa some com ela
     let mut orig = RECT::default();
     let _ = GetWindowRect(hwnd, &mut orig);
@@ -1027,12 +1080,15 @@ unsafe extern "system" fn on_dialog(_: HWINEVENTHOOK, ev: u32, hwnd: HWND, obj: 
         shared(|s| s.orig_pos.insert(k, orig));
     }
     // tira a original da tela; se não der (programa elevado), ela fica
-    if SetWindowPos(hwnd, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_err() {
+    if SetWindowPos(hwnd, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_err() {
         shared(|s| s.busy.remove(&k));
         unveil(hwnd);
         return;
     }
-    std::thread::spawn(move || serve(r));
+    // Enumeração de controles, leitura de filtros e chamadas WM_GETTEXT podem aguardar a thread
+    // do aplicativo. Faça isso fora da thread que recebe os eventos do Shell.
+    let h = hk(hwnd);
+    std::thread::spawn(move || serve(read(hw(h))));
 }
 /// o último arquivo salvo por fora (até 20 s depois)
 pub fn last_saved() -> String {
