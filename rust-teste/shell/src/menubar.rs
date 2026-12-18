@@ -4136,8 +4136,8 @@ fn todas() -> Vec<HWND> {
 /// Windows. Depois de um `SW_HIDE` real (app em tela cheia, overview), o Windows descarta o
 /// conteúdo do DC. Voltar com `ShowWindow` sozinho deixa a janela visível mas vazia — sumiam a
 /// fonte e a UI. Forçar o repaint aqui (na thread da janela, via WM_PAINT) garante que o conteúdo
-/// seja redesenhado ao reaparecer. O Launchpad do MyDockFinder não usa este caminho: só cobre a
-/// janela, sem esconder, para não haver o intervalo em branco.
+/// seja redesenhado ao reaparecer. O Launchpad do MyDockFinder não usa este caminho: a janela
+/// continua visível e na sua ordem Z normal, apenas coberta pelo painel dele.
 unsafe fn repaint(b: HWND) {
     if b.0.is_null() || !IsWindow(b).as_bool() {
         return;
@@ -4263,25 +4263,18 @@ pub fn set_fullscreen(on: bool, mon: HMONITOR, janela: HWND) {
     if s().bar.0.is_null() {
         return;
     }
-    // MyDockFinder's Launchpad is a topmost tool window, not a real full-screen app. Keep the
-    // menu bar painted and merely move it behind the Launchpad; SW_HIDE discards its cached DC
-    // and caused the menu text/UI to disappear intermittently when the Launchpad closed.
-    let mdf_lp_was = s().mdf_lp_on;
+    // MyDockFinder's Launchpad is a topmost tool window, not a real full-screen app. Do not hide
+    // the menu bar: SW_HIDE discards its cached DC and caused the text/UI to disappear when the
+    // Launchpad closed. Leave the z-order alone too — the Launchpad covers the bar naturally
+    // (build71 behavior). Moving the bar to HWND_BOTTOM here made it lose input after closing.
     let mdf_lp = on && crate::mydockfinder::launchpad_on(mon).is_some();
     s().mdf_lp_on = mdf_lp;
     let mut rev = false;
     unsafe {
         if mdf_lp {
-            for b in todas() {
-                if b.0.is_null() {
-                    continue;
-                }
-                if MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST) == mon {
-                    let _ = SetWindowPos(b, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-            }
             return;
         }
+
         if on && !mon.0.is_null() && !bloqueio::active() && shell::setting("barra_tela_cheia", "1") == "1" {
             // o app em tela cheia, mesmo com o foco em outro monitor (issue #126)
             rev = !janela_de_jogo(if janela.0.is_null() { GetForegroundWindow() } else { janela });
@@ -4301,12 +4294,6 @@ pub fn set_fullscreen(on: bool, mon: HMONITOR, janela: HWND) {
         let alheias = shell::alheias_no_topo(); // as "sempre por cima" de outros apps (issue #33) voltam por cima no fim
         for b in todas() {
             let hm = MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST);
-            if !on && mdf_lp_was && hm == mon {
-                // O Launchpad já não cobre a barra: volta ao topo sem passar por SW_HIDE.
-                let _ = SetWindowPos(b, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                repaint(b);
-                continue;
-            }
             let hide = escondida(b, hm);
             if hide == !IsWindowVisible(b).as_bool() {
                 continue;
