@@ -76,6 +76,49 @@ static LAST_WORK: Global<Vec<(isize, RECT)>> = Global::new(Vec::new());
 static SESSION_REFRESH_UNTIL: AtomicU32 = AtomicU32::new(0);
 static HIDDEN_BARS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static WM_SHELLHOOK: AtomicU32 = AtomicU32::new(0);
+#[derive(Default)]
+struct WorkAreaRetry {
+    target: Option<RECT>,
+    last_at: Option<u32>,
+    repeated: u32,
+    paused_until: u32,
+}
+static WORK_AREA_RETRY: Mutex<WorkAreaRetry> = Mutex::new(WorkAreaRetry {
+    target: None,
+    last_at: None,
+    repeated: 0,
+    paused_until: 0,
+});
+fn register_work_area_retry(state: &mut WorkAreaRetry, now: u32, target: RECT) -> bool {
+    const REPEAT_WINDOW_MS: u32 = 10_000;
+    const PAUSE_MS: u32 = 30_000;
+    if state.paused_until != 0 && state.paused_until.wrapping_sub(now) as i32 > 0 {
+        if state.target == Some(target) {
+            return false;
+        }
+        *state = WorkAreaRetry::default();
+    }
+    if state.paused_until != 0 {
+        *state = WorkAreaRetry::default();
+    }
+    if state.target == Some(target) && state.last_at.is_some_and(|last| now.wrapping_sub(last) <= REPEAT_WINDOW_MS) {
+        state.repeated += 1;
+    } else {
+        state.target = Some(target);
+        state.repeated = 1;
+    }
+    state.last_at = Some(now);
+    if state.repeated < 3 {
+        return true;
+    }
+    state.paused_until = now.wrapping_add(PAUSE_MS);
+    state.repeated = 0;
+    log!("área de trabalho: outro componente está revertendo a mesma faixa; suspendendo avisos às janelas por {} s (a reserva continua aplicada)", PAUSE_MS / 1000);
+    false
+}
+fn work_area_retry_allowed(now: u32, target: RECT) -> bool {
+    register_work_area_retry(&mut WORK_AREA_RETRY.lock().unwrap(), now, target)
+}
 // estado do gancho do teclado (só a thread do gancho mexe)
 static ALT_TAB: AtomicBool = AtomicBool::new(false);
 /// o Alt+Tab deste aperto do Alt ficou com o seletor do Windows
@@ -937,15 +980,15 @@ fn frente_elevada() -> core::result::Result<Option<String>, i32> {
         let _ = QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, PWSTR(nome.as_mut_ptr()), &mut n);
         let exe = String::from_utf16_lossy(&nome[..n as usize]).rsplit('\\').next().unwrap_or("").to_string();
         let mut tok = HANDLE::default();
-        let mut elevado = false;
-        if comum::windows::Win32::System::Threading::OpenProcessToken(ph, comum::windows::Win32::Security::TOKEN_QUERY, &mut tok).is_ok() {
+        let elevado = if comum::windows::Win32::System::Threading::OpenProcessToken(ph, comum::windows::Win32::Security::TOKEN_QUERY, &mut tok).is_ok() {
             let mut e = comum::windows::Win32::Security::TOKEN_ELEVATION::default();
             let mut got = 0u32;
-            elevado = comum::windows::Win32::Security::GetTokenInformation(tok, comum::windows::Win32::Security::TokenElevation, Some(&mut e as *mut _ as *mut _), 4, &mut got).is_ok() && e.TokenIsElevated != 0;
+            let r = comum::windows::Win32::Security::GetTokenInformation(tok, comum::windows::Win32::Security::TokenElevation, Some(&mut e as *mut _ as *mut _), 4, &mut got).is_ok() && e.TokenIsElevated != 0;
             let _ = CloseHandle(tok);
+            r
         } else {
-            elevado = GetLastError() == ERROR_ACCESS_DENIED; // a ficha de um elevado não abre daqui
-        }
+            GetLastError() == ERROR_ACCESS_DENIED // a ficha de um elevado não abre daqui
+        };
         let _ = CloseHandle(ph);
         Ok(elevado.then_some(exe))
     }
@@ -1464,8 +1507,15 @@ fn ocultar_automatico_off() {
     if shell::foto() {
         return;
     }
+    static TENTOU: AtomicBool = AtomicBool::new(false);
+    if TENTOU.load(Ordering::Acquire) {
+        return; // não disputa o estado com o Explorador a cada WM_SETTINGCHANGE
+    }
     let st = estado_da_barra(false, 0);
     if st & ABS_AUTOHIDE as usize == 0 {
+        return;
+    }
+    if TENTOU.swap(true, Ordering::AcqRel) {
         return;
     }
     if shell::setting("barra_windows_ocultar_antes", "").is_empty() {
@@ -1596,6 +1646,14 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         if !GetMonitorInfoW(hm, &mut mi).as_bool() {
             return RECT::default();
         }
+        // Com a barra registrada como AppBar, o rcWork que o Explorer calcula já inclui a
+        // reserva do topo e a faixa do MDF. Usá-lo evita descontar a barra duas vezes.
+        if crate::appbar::is_active() {
+            let r = mi.rcWork;
+            if r.right - r.left > 200 && r.bottom - r.top > 200 {
+                return r;
+            }
+        }
         let mut want = mi.rcMonitor;
         want.top += menubar::reserved_on(hm);
         if dock::on_monitor(hm) {
@@ -1624,7 +1682,8 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
             }
         }
         // issue #384: a borda que outro programa reservou (AppBar, como o SideDesk) continua dele
-        for (hw, edge, pedido) in crate::tray::app_bars() {
+        let app_bars = crate::tray::app_bars(); // uma só leitura (retain+clone+IsWindow), reusada abaixo
+        for &(hw, edge, pedido) in &app_bars {
             if shell::class_name(hw) == "MyDockAPP" {
                 // O pacote é o pedido ANTES de o Explorador negociar o AppBar. Durante o reinício
                 // contém faixas vazias ou de animação. Reaplicá-las impede o Dock de concluir a troca.
@@ -1690,7 +1749,7 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         // do Dock; quando a mensagem do Dock chegava, a janela saltava. Enquanto não há nenhum
         // AppBar registrado, manter a borda que o Windows já calculou evita esse salto no arranque.
         // Só se aplica quando a diferença é uma reserva de borda plausível (não uma área inválida).
-        if mydock || crate::tray::app_bars().is_empty() {
+        if mydock || app_bars.is_empty() {
             let cur = mi.rcWork;
             let m = mi.rcMonitor;
             if cur.bottom < m.bottom && cur.bottom > m.top + 200 {
@@ -1713,11 +1772,22 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         want
     }
 }
-pub fn apply_work_area() {
+pub fn apply_work_area() -> bool {
     if QUITTING.load(Ordering::Relaxed) || shell::foto() {
-        return;
+        return false;
     }
-    let mut changed = false;
+    // Enquanto a barra é AppBar do topo (MyDockFinder ativo), o Explorer é o único dono da área
+    // de trabalho: ele soma a nossa faixa e a do MDF. Escrever SPI_SETWORKAREA aqui criaria uma
+    // segunda autoridade e o vaivém voltaria. Limites/central leem a área real via work_area_for.
+    if crate::appbar::is_active() {
+        return false;
+    }
+    struct ApplyState {
+        changed: bool,
+        retry_checked: bool,
+        notify_allowed: bool,
+    }
+    let mut state = ApplyState { changed: false, retry_checked: false, notify_allowed: false };
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(hm, &mut mi).as_bool() {
@@ -1732,6 +1802,13 @@ pub fn apply_work_area() {
             }
             return TRUE;
         }
+        let state = &mut *(l.0 as *mut ApplyState);
+        if !state.retry_checked {
+            state.notify_allowed = work_area_retry_allowed(GetTickCount(), want);
+            state.retry_checked = true;
+        }
+        // A reserva da barra nunca fica desligada: pausar a correção deixava a área de trabalho
+        // sem os 45 px do topo e as maximizadas passavam por cima da barra de menus.
         log!("área de trabalho estava {},{}-{},{}; agora {},{}-{},{}", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
         // sem SPIF_SENDCHANGE: o aviso geral fazia o Explorador recalcular e desfazer
         let ok = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut want as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -1739,15 +1816,20 @@ pub fn apply_work_area() {
             if stable {
                 remember_work(hm, want);
             }
-            *(l.0 as *mut bool) = true;
+            state.changed = true;
         }
         TRUE
     }
     unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut changed as *mut _ as isize));
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut state as *mut _ as isize));
     }
-    if !changed {
-        return;
+    if !state.changed {
+        return false;
+    }
+    if !state.notify_allowed {
+        // A faixa voltou a ser nossa. Durante uma sequência de reversões, não pedir a todas as
+        // maximizadas que se reposicionem de novo a cada troca evita o vaivém da barra e das janelas.
+        return true;
     }
     // avisa só as janelas dos apps: o DefWindowProc reencaixa as maximizadas na área nova
     unsafe extern "system" fn cb2(h: HWND, _: LPARAM) -> BOOL {
@@ -1766,11 +1848,13 @@ pub fn apply_work_area() {
     unsafe {
         let _ = EnumWindows(Some(cb2), LPARAM(0));
     }
+    true
 }
 fn restore() {
     if QUITTING.swap(true, Ordering::Relaxed) {
         return;
     }
+    crate::appbar::stop(); // devolve a borda do topo ao Explorer antes de sair
     para_vigia_teclado();
     tray::stop();
     menus::stop();
@@ -1962,7 +2046,12 @@ pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
             }
         }
         let c = shell::class_name(fg);
-        if mesa::is_desk_class(&c) || c == "Shell_TrayWnd" {
+        // build71: o Launchpad do MyDockFinder é uma janela de ferramenta TOPMOST, não um app em
+        // tela cheia. Excluí-lo aqui (na raiz) mantém a barra de menus visível e só coberta pelo
+        // painel dele — sem SW_HIDE (que descarta o DC e some a fonte/UI ao fechar) e sem mexer
+        // no z-order (que fazia a barra perder o input depois). A Ilha continua a tratar o
+        // Launchpad pelo próprio mydockfinder::launchpad_on().
+        if mesa::is_desk_class(&c) || c == "Shell_TrayWnd" || c == "MyDockLaunchpad" {
             return false;
         }
         // PR #355: janela escondida (outra Mesa) ou "ampliada" pela nossa barra não é tela cheia; conta a área de
@@ -2514,9 +2603,9 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         refresh_after_session_change();
         crate::limites::reconferir_todas();
     }
-    if m == WM_SETTINGCHANGE && w_.0 == SPI_SETWORKAREA.0 as usize && !QUITTING.load(Ordering::Relaxed) {
-        // outro programa devolveu a área de trabalho para a tela inteira: reaplica a nossa NA HORA (issue #1), no
-        // máximo 8 por segundo; a briga (3 ou mais em 1 s) desliga o ocultar automático da barra do Windows (issue #62)
+    if m == WM_SETTINGCHANGE && w_.0 == SPI_SETWORKAREA.0 as usize && !QUITTING.load(Ordering::Relaxed) && !crate::appbar::is_active() {
+        // outro programa devolveu a área de trabalho para a tela inteira: corrige uma vez por segundo no máximo;
+        // o timer periódico também recupera o estado quando o Explorer ainda está atualizando a barra
         static WIN: AtomicU32 = AtomicU32::new(0);
         static N: AtomicI32 = AtomicI32::new(0);
         let now = GetTickCount();
@@ -2525,9 +2614,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             N.store(0, Ordering::Relaxed);
         }
         let n = N.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 8 {
-            apply_work_area();
-            crate::limites::reconferir_todas(); // as janelas que o Windows pôs debaixo da barra nessa hora voltam
+        if n == 1 {
+            if apply_work_area() {
+                crate::limites::reconferir_todas(); // só reinicia as correções quando a área realmente mudou
+            }
         }
         if n == 3 {
             ocultar_automatico_off();
@@ -2888,6 +2978,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     }
                     check_fullscreen();
                     hide_taskbars();
+                    crate::appbar::sync(); // AppBar do topo enquanto o MyDockFinder está ativo
                     apply_work_area();
                     if shell::setting("finder_reserva", "1") == "1" {
                         ensure_reserve();
@@ -3360,11 +3451,9 @@ pub fn rodar(args: &[String]) -> i32 {
         if CAPTURA_EXE.load(Ordering::Relaxed) {
             ensure_screenshot();
         } else {
-            unsafe {
-                if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
-                    let _ = PostMessageW(w_, RegisterWindowMessageW(w!("SequoiaCaptura")), WPARAM(0), LPARAM(0));
-                    log!("Captura de Tela do WacOS desligada (captura_mac=0): residente fechada");
-                }
+            if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
+                let _ = PostMessageW(w_, RegisterWindowMessageW(w!("SequoiaCaptura")), WPARAM(0), LPARAM(0));
+                log!("Captura de Tela do WacOS desligada (captura_mac=0): residente fechada");
             }
         }
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT);
@@ -3405,6 +3494,27 @@ pub fn rodar(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::key_thread_needed;
+
+    #[test]
+    fn work_area_retries_pause_only_after_repeated_reversions() {
+        let mut state = super::WorkAreaRetry::default();
+        let target = super::RECT { left: 0, top: 45, right: 2560, bottom: 1496 };
+        assert!(super::register_work_area_retry(&mut state, 1_000, target));
+        assert!(super::register_work_area_retry(&mut state, 2_000, target));
+        assert!(!super::register_work_area_retry(&mut state, 3_000, target));
+        assert!(!super::register_work_area_retry(&mut state, 10_000, target));
+        assert!(super::register_work_area_retry(&mut state, 33_000, target));
+    }
+
+    #[test]
+    fn work_area_retry_starts_a_new_streak_for_a_new_target_and_wraps_ticks() {
+        let mut state = super::WorkAreaRetry::default();
+        let first = super::RECT { left: 0, top: 45, right: 2560, bottom: 1496 };
+        let second = super::RECT { left: 0, top: 50, right: 2560, bottom: 1496 };
+        assert!(super::register_work_area_retry(&mut state, u32::MAX - 1_000, first));
+        assert!(super::register_work_area_retry(&mut state, 500, first));
+        assert!(super::register_work_area_retry(&mut state, 1_000, second));
+    }
 
     #[test]
     fn refresh_deadline_covers_the_first_tick_and_wraparound() {

@@ -330,10 +330,12 @@ unsafe fn anota_appbar(cd: &COPYDATASTRUCT) {
     };
     let v = APPBARS.get();
     let pos = v.iter().position(|a| a.0 == hw.0 as isize);
+    let mut mudou = false;
     if msg == 1 {
         // ABM_REMOVE
         if let Some(i) = pos {
             v.remove(i);
+            mudou = true;
             log!("appbar: saiu {:?}", hw.0);
             // O app pode estar apenas trocando de sessão/janela e já volta com um rc de animação.
             // Preserva a última área estável em vez de adotar o valor temporário.
@@ -346,17 +348,24 @@ unsafe fn anota_appbar(cd: &COPYDATASTRUCT) {
         let atual = (hw.0 as isize, edge, pedido);
         match pos {
             Some(i) => {
-                if v[i] != atual {
+                mudou = v[i] != atual;
+                if mudou {
                     log!("appbar: {:?} muda a borda {} ({},{}-{},{})", hw.0, edge, pedido.left, pedido.top, pedido.right, pedido.bottom);
                 }
                 v[i] = atual;
             }
             None => {
                 v.push(atual);
+                mudou = true;
                 log!("appbar: {:?} reserva a borda {} ({},{}-{},{})", hw.0, edge, pedido.left, pedido.top, pedido.right, pedido.bottom);
             }
         }
     } else {
+        return;
+    }
+    // O MyDockFinder reenvia ABM_SETPOS com a mesma faixa sempre que a área de trabalho muda.
+    // Reaplicar a nossa a cada reenvio fazia os dois competirem sem parar (barra e janelas tremendo).
+    if !mudou {
         return;
     }
     unsafe extern "system" fn depois(h: HWND, _: u32, id: usize, _: u32) {

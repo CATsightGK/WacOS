@@ -2232,7 +2232,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
                 let Some(battery) = st.battery else { continue };
                 let pct = battery.percent;
                 let inside = estilo == EstiloBateria::Interno;
-                let body_width = if inside { 25.0 } else if (!liquid::on() && !liquid::leopard()) { 21.0 } else { 22.0 }; // Sequoia: 22 com o contorno
+                let body_width = if inside { 25.0 } else if !liquid::on() && !liquid::leopard() { 21.0 } else { 22.0 }; // Sequoia: 22 com o contorno
                 let label = (estilo == EstiloBateria::Separado).then(|| format!("{pct}%"));
                 let icon_width = body_width + 3.5;
                 let bx = slot(largura_bateria(&tf_n), Kind::Batt, 0, &mut r);
@@ -2857,7 +2857,7 @@ fn render_principal() {
 fn largura_bateria(tf: &IDWriteTextFormat) -> f32 {
     let estilo = EstiloBateria::ler(&shell::setting(BARRA_BATERIA_ESTILO, ""), liquid::golden());
     // Sequoia: a ponta vai até 3 pt depois do corpo (draw_battery); a caixa fica justa, como os símbolos
-    let icon_width = (if estilo == EstiloBateria::Interno { 25.0 } else if (!liquid::on() && !liquid::leopard()) { 21.0 } else { 22.0 }) + if tema_seq() { 3.0 } else { 3.5 };
+    let icon_width = (if estilo == EstiloBateria::Interno { 25.0 } else if !liquid::on() && !liquid::leopard() { 21.0 } else { 22.0 }) + if tema_seq() { 3.0 } else { 3.5 };
     if estilo == EstiloBateria::Separado {
         icon_width + 4.0 + ui::text_width(tf, &format!("{}%", s().st.battery.map_or(0, |battery| battery.percent))).ceil()
     } else {
@@ -3924,7 +3924,12 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             let _ = PostMessageW(s().bar, WM_BARDISPLAYS, WPARAM(0), LPARAM(0));
             return LRESULT(0);
         }
-        _ => {}
+        _ => {
+            // AppBar do topo (compatibilidade MyDockFinder): o Explorer pede ABN_POSCHANGED
+            if h == s().bar && crate::appbar::on_message(h, m, w_) {
+                return LRESULT(0);
+            }
+        }
     }
     DefWindowProcW(h, m, w_, l)
 }
@@ -4124,6 +4129,19 @@ fn todas() -> Vec<HWND> {
     all.extend(s().extras.iter().copied());
     all
 }
+/// A barra é pintada por `render()` (BitBlt de um DC próprio), não pelo WM_PAINT automático do
+/// Windows. Depois de um `SW_HIDE` real (app em tela cheia, overview), o Windows descarta o
+/// conteúdo do DC. Voltar com `ShowWindow` sozinho deixa a janela visível mas vazia — sumiam a
+/// fonte e a UI. Forçar o repaint aqui (na thread da janela, via WM_PAINT) garante que o conteúdo
+/// seja redesenhado ao reaparecer. O Launchpad do MyDockFinder não usa este caminho: a janela
+/// continua visível e na sua ordem Z normal, apenas coberta pelo painel dele.
+unsafe fn repaint(b: HWND) {
+    if b.0.is_null() || !IsWindow(b).as_bool() {
+        return;
+    }
+    let _ = InvalidateRect(b, None, false);
+    let _ = UpdateWindow(b);
+}
 pub fn set_overview(mon: HMONITOR) {
     let old = std::mem::replace(&mut s().overview_mon, mon);
     if old == mon {
@@ -4138,6 +4156,9 @@ pub fn set_overview(mon: HMONITOR) {
             if screen == old || screen == mon {
                 let hide = escondida(bar, screen);
                 let _ = ShowWindow(bar, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                if !hide {
+                    repaint(bar); // SW_HIDE descartou o DC: redesenha ao sair do overview
+                }
                 sync_vidro(bar);
             }
         }
@@ -4152,13 +4173,15 @@ fn revela(on: bool) {
     let alheias = shell::alheias_no_topo();
     unsafe {
         for b in todas() {
-            let hide = escondida(b, MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST));
+            let hm = MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST);
+            let hide = escondida(b, hm);
             if hide == !IsWindowVisible(b).as_bool() {
                 continue;
             }
             let _ = ShowWindow(b, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
             if !hide {
                 let _ = SetWindowPos(b, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                repaint(b); // o DC pode ter sido descartado por um SW_HIDE de outra causa
             }
         }
     }
@@ -4237,6 +4260,8 @@ pub fn set_fullscreen(on: bool, mon: HMONITOR, janela: HWND) {
     if s().bar.0.is_null() {
         return;
     }
+    // O Launchpad do MyDockFinder é excluído em principal::is_fullscreen() (raiz), como no
+    // build71: nunca chega aqui como "tela cheia", então a barra só é coberta, nunca escondida.
     let mut rev = false;
     unsafe {
         if on && !mon.0.is_null() && !bloqueio::active() && shell::setting("barra_tela_cheia", "1") == "1" {
@@ -4257,13 +4282,15 @@ pub fn set_fullscreen(on: bool, mon: HMONITOR, janela: HWND) {
         }
         let alheias = shell::alheias_no_topo(); // as "sempre por cima" de outros apps (issue #33) voltam por cima no fim
         for b in todas() {
-            let hide = escondida(b, MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST));
+            let hm = MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST);
+            let hide = escondida(b, hm);
             if hide == !IsWindowVisible(b).as_bool() {
                 continue;
             }
             let _ = ShowWindow(b, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
             if !hide {
                 let _ = SetWindowPos(b, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                repaint(b); // SW_HIDE descartou o DC: redesenha fonte/UI ao voltar da tela cheia
             }
         }
         shell::devolve_alheias(&alheias);
