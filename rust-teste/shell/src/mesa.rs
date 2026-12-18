@@ -2291,6 +2291,13 @@ fn ensure_format() {
     }
 }
 unsafe fn draw_icons(rt: &ID2D1RenderTarget) {
+    draw_icons_in(rt, None);
+}
+
+/// Em uma pintura parcial, evita recriar os layouts DirectWrite de ícones fora do dano.
+/// O marquee invalida sua união antiga/nova, que pode cobrir a tela toda, mas normalmente
+/// só alguns ícones precisam ser redesenhados.
+unsafe fn draw_icons_in(rt: &ID2D1RenderTarget, clip: Option<RECT>) {
     ensure_format();
     let st = s();
     let key = rt.as_raw() as usize;
@@ -2310,8 +2317,19 @@ unsafe fn draw_icons(rt: &ID2D1RenderTarget) {
         if st.items[i].col < 0 {
             continue;
         }
-        let hi = st.items[i].sel || i as i32 == st.drop_hi;
         let ib = icon_box(&st.items[i]);
+        let lb = label_box(&st.items[i]);
+        if let Some(c) = clip {
+            let pad = (8.0 * k).ceil() as i32;
+            let left = ib.left.min(lb.left).floor() as i32 - pad;
+            let top = ib.top.floor() as i32 - pad;
+            let right = ib.right.max(lb.right).ceil() as i32 + pad;
+            let bottom = lb.bottom.ceil() as i32 + pad;
+            if right <= c.left || left >= c.right || bottom <= c.top || top >= c.bottom {
+                continue;
+            }
+        }
+        let hi = st.items[i].sel || i as i32 == st.drop_hi;
         if hi {
             let r = comum::rr(rf(ib.left - 4.0 * k, ib.top - 4.0 * k, ib.right + 4.0 * k, ib.bottom + 4.0 * k), 6.0 * k, 6.0 * k);
             br.SetColor(&col(0.0, 0.0, 0.0, 0.28));
@@ -2374,7 +2392,6 @@ unsafe fn draw_icons(rt: &ID2D1RenderTarget) {
             continue;
         }
         let it = &st.items[i];
-        let lb = label_box(it);
         let Ok(lay) = ui::dw().CreateTextLayout(&w(&it.name), &tf, lb.right - lb.left, lb.bottom - lb.top) else { continue };
         let claro = !it.sel && nome_escuro() && label_on_light(&lb);
         let la = if it.hidden { if it.sel { 0.85 } else { 0.55 } } else { 1.0 };
@@ -2464,25 +2481,29 @@ fn label_on_light(lb: &D2D_RECT_F) -> bool {
     }
 }/// papel de parede animado (Lively e parecidos): uma janela de outro programa dentro da mesa do Windows
 fn live_wallpaper_now() -> bool {
+    use std::cell::Cell;
     unsafe {
         let pm = FindWindowW(w!("Progman"), None).unwrap_or_default();
         let ex_pid = pid_of(pm);
-        let mut found = (ex_pid, false);
+        // O callback grava `found` via LPARAM (fora da visibilidade do borrow checker). Usar
+        // Cell<bool> torna essa mutação explícita e evita o aviso de condição imutável no while.
+        struct Found { pid: u32, flag: Cell<bool> }
+        let found = Found { pid: ex_pid, flag: Cell::new(false) };
         unsafe extern "system" fn cb(c: HWND, l: LPARAM) -> BOOL {
-            let st = &mut *(l.0 as *mut (u32, bool));
+            let st = &*(l.0 as *const Found);
             let pid = pid_of(c);
-            if pid != 0 && pid != st.0 && pid != GetCurrentProcessId() && IsWindowVisible(c).as_bool() {
-                st.1 = true;
+            if pid != 0 && pid != st.pid && pid != GetCurrentProcessId() && IsWindowVisible(c).as_bool() {
+                st.flag.set(true);
                 return FALSE;
             }
             TRUE
         }
-        let lp = LPARAM(&mut found as *mut _ as isize);
+        let lp = LPARAM(&found as *const _ as isize);
         if !pm.0.is_null() {
             let _ = EnumChildWindows(pm, Some(cb), lp);
         }
         let mut w_ = HWND::default();
-        while !found.1 {
+        while !found.flag.get() {
             w_ = FindWindowExW(None, w_, w!("WorkerW"), None).unwrap_or_default();
             if w_.0.is_null() {
                 break;
@@ -2491,7 +2512,7 @@ fn live_wallpaper_now() -> bool {
                 let _ = EnumChildWindows(w_, Some(cb), lp);
             }
         }
-        found.1
+        found.flag.get()
     }
 }
 fn paint_layered(m: &mut Mon) {
@@ -2848,7 +2869,7 @@ fn paint(m: &mut Mon) {
                         rt.BeginDraw();
                         rt.SetTransform(&mat::trans(-u.left as f32, -u.top as f32));
                         rt.PushAxisAlignedClip(&rf(u.left as f32, u.top as f32, u.right as f32, u.bottom as f32), D2D1_ANTIALIAS_MODE_ALIASED);
-                        draw_icons(&rt.cast().unwrap());
+                        draw_icons_in(&rt.cast().unwrap(), Some(u));
                         rt.PopAxisAlignedClip();
                         rt.SetTransform(&mat::ident());
                         if rt.EndDraw(None, None).is_err() {
