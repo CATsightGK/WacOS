@@ -162,8 +162,36 @@ fn display_filter_matches_only_whole_device_names() {
     assert!(display_allowed(omit, ""));
 }
 
+/// Snapshot dos ajustes invalidado por GERACAO. O caminho de pintura (menubar/render) lê o mesmo
+/// ajuste dezenas de vezes por frame; sem cache cada leitura toma a RwLock e clona uma String.
+/// Toda escrita em SETTINGS incrementa GERACAO logo depois (ver set_setting/recarregar), então o
+/// snapshot nunca fica stale por mais de uma leitura.
+static SETTING_CACHE: OnceLock<Mutex<(u64, BTreeMap<String, String>)>> = OnceLock::new();
 pub fn setting(key: &str, def: &str) -> String {
-    SETTINGS.read().unwrap().get(key).cloned().unwrap_or_else(|| def.to_string())
+    let gen = GERACAO.load(std::sync::atomic::Ordering::Relaxed);
+    let cache = SETTING_CACHE.get_or_init(|| Mutex::new((u64::MAX, BTreeMap::new())));
+    // Fast path: snapshot atual, sem tocar na RwLock de SETTINGS.
+    if let Ok(g) = cache.lock() {
+        if g.0 == gen {
+            if let Some(v) = g.1.get(key) {
+                return v.clone();
+            }
+            return def.to_string();
+        }
+    }
+    // Slow path: GERACAO mudou — reconstrói o snapshot a partir da fonte.
+    // Rotula com a geração lida DEPOIS do clone: se uma escrita chegou no meio, o rótulo
+    // já é o novo e a próxima leitura reconstrói de novo (não guardamos valor stale).
+    let mapa = SETTINGS.read().unwrap().clone();
+    let result = mapa.get(key).cloned().unwrap_or_else(|| def.to_string());
+    let gen_after = GERACAO.load(std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut g) = cache.lock() {
+        if gen_after >= g.0 {
+            g.0 = gen_after;
+            g.1 = mapa;
+        }
+    }
+    result
 }
 fn app_matches(list: &str, path: &str) -> bool {
     let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();

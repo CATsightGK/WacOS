@@ -843,7 +843,7 @@ unsafe fn draw(dc: &ID2D1DeviceContext, m: &Mon, ww: f32, hh: f32, now: f64) {
     let c = pt(f.right - 11.0, cy);
     if st.checking {
         // girando enquanto confere (uma volta por segundo)
-        let a0 = ((now / 1000.0 * 6.283) % 6.283) as f32;
+        let a0 = ((now / 1000.0 * std::f64::consts::TAU) % std::f64::consts::TAU) as f32;
         for i in 0..8 {
             let a = a0 + i as f32 * 0.785;
             br.SetColor(&col(1.0, 1.0, 1.0, (0.2 + 0.8 * i as f32 / 7.0) * bot_a));

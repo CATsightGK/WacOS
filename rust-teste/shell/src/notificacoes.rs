@@ -3055,7 +3055,7 @@ fn checar_avisos() {
         if st.avisados.contains(&key) || due.iter().any(|d| d.0 == key) {
             return;
         }
-        let id = AVISO_ID + (SEQ.fetch_add(1, Ordering::Relaxed) + 1 & 0xFF_FFFF);
+        let id = AVISO_ID + ((SEQ.fetch_add(1, Ordering::Relaxed) + 1) & 0xFF_FFFF);
         due.push((key, Note { id, aumid: format!("{dir}\\{exe}"), app: tr(app), title, body, time: now_ft(), ..Default::default() }));
     };
     for v in read_tsv(&shell_data("lembretes.txt")) {

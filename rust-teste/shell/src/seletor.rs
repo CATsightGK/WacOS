@@ -252,7 +252,7 @@ fn paint_leopard() {
         if let Some(e) = st.list.get(st.sel) {
             thread_local!(static TF: IDWriteTextFormat = {
                 let f = ui::format_face("Lucida Sans Unicode", 13.0, DWRITE_FONT_WEIGHT_BOLD);
-                unsafe { let _ = comum::cjk::alinhar(&f, DWRITE_TEXT_ALIGNMENT_CENTER); }
+                let _ = comum::cjk::alinhar(&f, DWRITE_TEXT_ALIGNMENT_CENTER);
                 f
             });
             let cx = m.pad_x + st.sel as f32 * m.pitch + m.tile / 2.0;

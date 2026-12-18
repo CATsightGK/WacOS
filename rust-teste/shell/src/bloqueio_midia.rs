@@ -958,7 +958,7 @@ pub fn start() {
                                     }
                                     11 => {
                                         if arg != 0 {
-                                            let t = unsafe { GetTickCount64() };
+                                            let t = GetTickCount64();
                                             EQ_UNTIL_MS.store(t + 4000, Ordering::Release);
                                             crate::espectro::liga_lock(true);
                                         } else {

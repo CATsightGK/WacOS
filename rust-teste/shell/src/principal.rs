@@ -980,15 +980,15 @@ fn frente_elevada() -> core::result::Result<Option<String>, i32> {
         let _ = QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, PWSTR(nome.as_mut_ptr()), &mut n);
         let exe = String::from_utf16_lossy(&nome[..n as usize]).rsplit('\\').next().unwrap_or("").to_string();
         let mut tok = HANDLE::default();
-        let mut elevado = false;
-        if comum::windows::Win32::System::Threading::OpenProcessToken(ph, comum::windows::Win32::Security::TOKEN_QUERY, &mut tok).is_ok() {
+        let elevado = if comum::windows::Win32::System::Threading::OpenProcessToken(ph, comum::windows::Win32::Security::TOKEN_QUERY, &mut tok).is_ok() {
             let mut e = comum::windows::Win32::Security::TOKEN_ELEVATION::default();
             let mut got = 0u32;
-            elevado = comum::windows::Win32::Security::GetTokenInformation(tok, comum::windows::Win32::Security::TokenElevation, Some(&mut e as *mut _ as *mut _), 4, &mut got).is_ok() && e.TokenIsElevated != 0;
+            let r = comum::windows::Win32::Security::GetTokenInformation(tok, comum::windows::Win32::Security::TokenElevation, Some(&mut e as *mut _ as *mut _), 4, &mut got).is_ok() && e.TokenIsElevated != 0;
             let _ = CloseHandle(tok);
+            r
         } else {
-            elevado = GetLastError() == ERROR_ACCESS_DENIED; // a ficha de um elevado não abre daqui
-        }
+            GetLastError() == ERROR_ACCESS_DENIED // a ficha de um elevado não abre daqui
+        };
         let _ = CloseHandle(ph);
         Ok(elevado.then_some(exe))
     }
@@ -1682,7 +1682,8 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
             }
         }
         // issue #384: a borda que outro programa reservou (AppBar, como o SideDesk) continua dele
-        for (hw, edge, pedido) in crate::tray::app_bars() {
+        let app_bars = crate::tray::app_bars(); // uma só leitura (retain+clone+IsWindow), reusada abaixo
+        for &(hw, edge, pedido) in &app_bars {
             if shell::class_name(hw) == "MyDockAPP" {
                 // O pacote é o pedido ANTES de o Explorador negociar o AppBar. Durante o reinício
                 // contém faixas vazias ou de animação. Reaplicá-las impede o Dock de concluir a troca.
@@ -1748,7 +1749,7 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         // do Dock; quando a mensagem do Dock chegava, a janela saltava. Enquanto não há nenhum
         // AppBar registrado, manter a borda que o Windows já calculou evita esse salto no arranque.
         // Só se aplica quando a diferença é uma reserva de borda plausível (não uma área inválida).
-        if mydock || crate::tray::app_bars().is_empty() {
+        if mydock || app_bars.is_empty() {
             let cur = mi.rcWork;
             let m = mi.rcMonitor;
             if cur.bottom < m.bottom && cur.bottom > m.top + 200 {
@@ -2045,7 +2046,12 @@ pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
             }
         }
         let c = shell::class_name(fg);
-        if mesa::is_desk_class(&c) || c == "Shell_TrayWnd" {
+        // build71: o Launchpad do MyDockFinder é uma janela de ferramenta TOPMOST, não um app em
+        // tela cheia. Excluí-lo aqui (na raiz) mantém a barra de menus visível e só coberta pelo
+        // painel dele — sem SW_HIDE (que descarta o DC e some a fonte/UI ao fechar) e sem mexer
+        // no z-order (que fazia a barra perder o input depois). A Ilha continua a tratar o
+        // Launchpad pelo próprio mydockfinder::launchpad_on().
+        if mesa::is_desk_class(&c) || c == "Shell_TrayWnd" || c == "MyDockLaunchpad" {
             return false;
         }
         // PR #355: janela escondida (outra Mesa) ou "ampliada" pela nossa barra não é tela cheia; conta a área de
@@ -3445,11 +3451,9 @@ pub fn rodar(args: &[String]) -> i32 {
         if CAPTURA_EXE.load(Ordering::Relaxed) {
             ensure_screenshot();
         } else {
-            unsafe {
-                if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
-                    let _ = PostMessageW(w_, RegisterWindowMessageW(w!("SequoiaCaptura")), WPARAM(0), LPARAM(0));
-                    log!("Captura de Tela do WacOS desligada (captura_mac=0): residente fechada");
-                }
+            if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
+                let _ = PostMessageW(w_, RegisterWindowMessageW(w!("SequoiaCaptura")), WPARAM(0), LPARAM(0));
+                log!("Captura de Tela do WacOS desligada (captura_mac=0): residente fechada");
             }
         }
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT);

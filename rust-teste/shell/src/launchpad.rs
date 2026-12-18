@@ -1891,7 +1891,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
                 if let Some(pk) = e_pasta(vi) {
                     if st.jiggle {
                         let tt = ((now - st.jiggle_at) / 1000.0) as f32;
-                        let ang = 2.0 * (tt * 6.2832 * 3.4 + k as f32 * 1.7).sin();
+                        let ang = 2.0 * (tt * std::f32::consts::TAU * 3.4 + k as f32 * 1.7).sin();
                         dc.SetTransform(&mat::mul(&mat::rot(ang, c.x, c.y), &zb));
                     }
                     let pulso = VOANDO.get().as_ref().filter(|v| v.pasta_vi == vi && now - v.at < VOO_MS).map_or(1.0, |v| {
@@ -1922,7 +1922,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
                     // balança uns 2 graus, cada um no seu ritmo (no novo, desacelera no fim até parar)
                     let tt = ((now - if st.jiggle { st.jiggle_at } else { st.novos_at }) / 1000.0) as f32;
                     let amp = if st.jiggle { 2.0 } else { 2.0 * ((5.0 - tt) / 0.5).clamp(0.0, 1.0) };
-                    let ang = amp * (tt * 6.2832 * 3.4 + k as f32 * 1.7).sin();
+                    let ang = amp * (tt * std::f32::consts::TAU * 3.4 + k as f32 * 1.7).sin();
                     dc.SetTransform(&mat::mul(&mat::rot(ang, c.x, c.y), &zb));
                 }
                 if let Some(b) = bmp(&rt, ai) {
@@ -2116,7 +2116,7 @@ unsafe fn desenha_painel(dc: &ID2D1DeviceContext, rt: &ID2D1RenderTarget, br: &I
         let c = painel_centro(g, &pg, i);
         if st.jiggle {
             let tt = ((now - st.jiggle_at) / 1000.0) as f32;
-            let ang = 2.0 * (tt * 6.2832 * 3.4 + i as f32 * 1.7).sin();
+            let ang = 2.0 * (tt * std::f32::consts::TAU * 3.4 + i as f32 * 1.7).sin();
             dc.SetTransform(&mat::mul(&mat::rot(ang, c.x, c.y), &zp));
         }
         let art = if st.all[ai].mac { g.icon } else { g.icon * 0.80 };

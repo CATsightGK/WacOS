@@ -1823,8 +1823,8 @@ pub mod rg {
         if qx > 0.0 && qy > 0.0 {
             let l = (qx * qx + qy * qy).sqrt();
             sdf = l - r;
-            nx = if l > 0.0 { qx / l } else { 0.7071 };
-            ny = if l > 0.0 { qy / l } else { 0.7071 };
+            nx = if l > 0.0 { qx / l } else { std::f32::consts::FRAC_1_SQRT_2 };
+            ny = if l > 0.0 { qy / l } else { std::f32::consts::FRAC_1_SQRT_2 };
         } else if qx > qy {
             sdf = qx - r;
             nx = 1.0;

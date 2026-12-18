@@ -2481,25 +2481,29 @@ fn label_on_light(lb: &D2D_RECT_F) -> bool {
     }
 }/// papel de parede animado (Lively e parecidos): uma janela de outro programa dentro da mesa do Windows
 fn live_wallpaper_now() -> bool {
+    use std::cell::Cell;
     unsafe {
         let pm = FindWindowW(w!("Progman"), None).unwrap_or_default();
         let ex_pid = pid_of(pm);
-        let mut found = (ex_pid, false);
+        // O callback grava `found` via LPARAM (fora da visibilidade do borrow checker). Usar
+        // Cell<bool> torna essa mutação explícita e evita o aviso de condição imutável no while.
+        struct Found { pid: u32, flag: Cell<bool> }
+        let found = Found { pid: ex_pid, flag: Cell::new(false) };
         unsafe extern "system" fn cb(c: HWND, l: LPARAM) -> BOOL {
-            let st = &mut *(l.0 as *mut (u32, bool));
+            let st = &*(l.0 as *const Found);
             let pid = pid_of(c);
-            if pid != 0 && pid != st.0 && pid != GetCurrentProcessId() && IsWindowVisible(c).as_bool() {
-                st.1 = true;
+            if pid != 0 && pid != st.pid && pid != GetCurrentProcessId() && IsWindowVisible(c).as_bool() {
+                st.flag.set(true);
                 return FALSE;
             }
             TRUE
         }
-        let lp = LPARAM(&mut found as *mut _ as isize);
+        let lp = LPARAM(&found as *const _ as isize);
         if !pm.0.is_null() {
             let _ = EnumChildWindows(pm, Some(cb), lp);
         }
         let mut w_ = HWND::default();
-        while !found.1 {
+        while !found.flag.get() {
             w_ = FindWindowExW(None, w_, w!("WorkerW"), None).unwrap_or_default();
             if w_.0.is_null() {
                 break;
@@ -2508,7 +2512,7 @@ fn live_wallpaper_now() -> bool {
                 let _ = EnumChildWindows(w_, Some(cb), lp);
             }
         }
-        found.1
+        found.flag.get()
     }
 }
 fn paint_layered(m: &mut Mon) {

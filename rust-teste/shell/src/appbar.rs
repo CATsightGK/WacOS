@@ -11,7 +11,7 @@
 //! gestor de área. Sem MDF, nada muda (o WacOS continua dono da própria área). Registrar/remover
 //! é idempotente e acompanha a barra aparecendo/sumindo (imersivo, ocultar, desligada, embaixo).
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
@@ -29,6 +29,11 @@ static REGISTRADO: AtomicBool = AtomicBool::new(false);
 static CALLBACK: AtomicU32 = AtomicU32::new(0);
 /// janela usada como AppBar (a barra principal)
 static APPBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+/// último estado confirmado por setpos: (hwnd, monitor, topo). Evita renegociar a faixa
+/// a cada segundo quando nada mudou (o usuário pediu para não "disputar" a área em regime estável).
+static LAST_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_MON: AtomicIsize = AtomicIsize::new(0);
+static LAST_TOP: AtomicI32 = AtomicI32::new(-1);
 
 fn callback_msg() -> u32 {
     let v = CALLBACK.load(Ordering::Relaxed);
@@ -59,12 +64,18 @@ pub fn on_message(h: HWND, m: u32, w_: WPARAM) -> bool {
 
 unsafe fn setpos(h: HWND) -> bool {
     let hm = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY) };
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if !GetMonitorInfoW(hm, &mut mi).as_bool() {
-        return false;
-    }
     let topo = menubar::reserved_on(hm);
     if topo <= 0 {
+        return false;
+    }
+    setpos_with(h, hm, topo)
+}
+
+/// Negocia a faixa com o Explorer e guarda o estado confirmado. `on_message` (ABN_POSCHANGED)
+/// chama sempre — o Explorer pediu de propósito; `sync` só chama quando o estado mudou.
+unsafe fn setpos_with(h: HWND, hm: HMONITOR, topo: i32) -> bool {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !GetMonitorInfoW(hm, &mut mi).as_bool() {
         return false;
     }
     let mut d = APPBARDATA {
@@ -81,6 +92,9 @@ unsafe fn setpos(h: HWND) -> bool {
     // até lá o topo fica em 0 e a barra fica coberta. Corrige uma vez, em silêncio, sem
     // broadcast — não é um laço de disputa, só fecha a janela de inicialização.
     bootstrap_work_area(hm, topo);
+    LAST_HWND.store(h.0 as isize, Ordering::Relaxed);
+    LAST_MON.store(hm.0 as isize, Ordering::Relaxed);
+    LAST_TOP.store(topo, Ordering::Relaxed);
     true
 }
 
@@ -143,6 +157,9 @@ unsafe fn unregister() {
     };
     SHAppBarMessage(ABM_REMOVE, &mut d);
     REGISTRADO.store(false, Ordering::Relaxed);
+    LAST_HWND.store(0, Ordering::Relaxed);
+    LAST_MON.store(0, Ordering::Relaxed);
+    LAST_TOP.store(-1, Ordering::Relaxed);
     log!("appbar: barra de menus saiu do AppBar (MyDockFinder não ativo)");
 }
 
@@ -154,11 +171,12 @@ pub fn sync() {
     }
     let mdf = mydockfinder::running();
     let h = menubar::hwnd();
-    let topo = if h.0.is_null() {
-        0
+    let hm = if h.0.is_null() {
+        HMONITOR::default()
     } else {
-        menubar::reserved_on(unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY) })
+        unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY) }
     };
+    let topo = if hm.0.is_null() { 0 } else { menubar::reserved_on(hm) };
     let want = mdf && topo > 0;
     unsafe {
         if !want {
@@ -169,8 +187,15 @@ pub fn sync() {
         }
         if !REGISTRADO.load(Ordering::Relaxed) {
             register(h);
-        } else {
-            setpos(h); // acompanha mudança de altura da barra
+            return;
+        }
+        // Regime estável: não renegocia a faixa a cada segundo. Só quando a janela, o monitor
+        // ou a altura reservada mudou; ABN_POSCHANGED continua forcando via on_message.
+        let changed = LAST_HWND.load(Ordering::Relaxed) != h.0 as isize
+            || LAST_MON.load(Ordering::Relaxed) != hm.0 as isize
+            || LAST_TOP.load(Ordering::Relaxed) != topo;
+        if changed {
+            setpos_with(h, hm, topo);
         }
     }
 }

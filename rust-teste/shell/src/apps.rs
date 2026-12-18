@@ -28,7 +28,7 @@ use crate::genio;
 use crate::seletor;
 use crate::mesa;
 use crate::launchpad;
-use crate::{jogos, liquid, log, notificacoes, shell, ui};
+use crate::{liquid, log, notificacoes, shell, ui};
 
 #[derive(Clone, Default)]
 pub struct AppWin {
@@ -865,57 +865,79 @@ pub fn refresh() -> bool {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut hs as *mut _ as isize));
     }
+    // Índice de leitura dos apps fixos, reconstruído uma vez por refresh em vez de varrer
+    // list() (e fazer lower() em cada exe) para cada janela — antes era O(janelas × apps)
+    // com várias alocações por comparação. A atualização de app fixo abaixo atualiza o índice.
+    struct Fixo {
+        idx: usize, id: String, exe: String, launch: String, name: String,
+        pinned: bool, finder: bool, original_exe: String,
+    }
+    // Índice de leitura dos apps: evita `lower(&a.exe)` alocado a cada janela (O(janelas × apps)).
+    // `idx` aponta para a posição em list(), para a atualização de versão escrever de volta no app real.
+    let mut fixos: Vec<Fixo> = list().iter().enumerate().map(|(idx, a)| Fixo {
+        idx, id: a.id.clone(), exe: lower(&a.exe), launch: lower(&a.launch),
+        pinned: a.pinned, finder: a.finder, name: a.name.clone(), original_exe: a.exe.clone(),
+    }).collect();
     for h in hs {
         if !is_taskbar_window(h) {
             continue;
         }
         let mut id = id_of_window(h);
         let exe = lower(&exe_of_window(h));
-        let id_fixo = list().iter().any(|a| a.id == id && a.pinned);
+        // Consulta viva em fixos (que a atualização de versão atualiza), equivalente ao
+        // `list().iter().any(...)` original — mas sem alocar lower() por comparação.
+        let id_fixo = fixos.iter().any(|a| a.pinned && a.id == id);
         if !id_fixo {
             if chrome_exe(&exe) {
                 if let Some(i) = chrome_pin_for_window(h, &id, &exe) {
                     id = list()[i].id.clone();
                 }
-            } else if let Some(a) = list().iter().find(|a| {
-                a.id != id && !a.exe.is_empty() && same_app_exe(&lower(&a.exe), &exe)
+            } else if let Some(f) = fixos.iter().find(|a| {
+                a.id != id && !a.exe.is_empty() && same_app_exe(&a.exe, &exe)
                     && (!id.starts_with("aumid:") || !a.id.starts_with("aumid:") || (a.pinned && exe_de_um_app(&exe)))
             }) {
-                id = a.id.clone();
+                id = f.id.clone();
             }
         }
         // app fixo que se atualizou enquanto o Shell rodava: é o mesmo ícone do Dock
         if !id.starts_with("aumid:") && exe.contains(|c: char| c.is_ascii_digit()) {
-            let mut salvou = false;
-            for a in list().iter_mut() {
-                if a.pinned && !a.finder && a.id != id && !a.exe.is_empty() && lower(&a.exe) != exe && ver_key(&a.exe) == ver_key(&exe) && ver_nums(&exe) > ver_nums(&lower(&a.exe)) {
-                    log!("dock: {} atualizou: {} -> {}", a.name, a.exe, exe);
-                    let id_was_exe = a.id == lower(&a.exe);
-                    if lower(&a.launch) == lower(&a.exe) {
-                        a.launch = exe_of_window(h);
-                    }
-                    a.exe = exe.clone();
-                    if id_was_exe {
-                        a.id = exe.clone();
-                    }
-                    id = a.id.clone();
-                    salvou = true;
+            // (idx, new_launch, id_was_exe, launch_was_exe, new_id)
+            let mut atualizado: Option<(usize, String, bool, bool, String)> = None;
+            for f in fixos.iter_mut() {
+                if !f.pinned || f.finder { continue; }
+                if f.id != id && !f.exe.is_empty() && f.exe != exe && ver_key(&f.original_exe) == ver_key(&exe) && ver_nums(&exe) > ver_nums(&f.exe) {
+                    log!("dock: {} atualizou: {} -> {}", f.name, f.original_exe, exe);
+                    let id_was_exe = f.id == f.exe;
+                    let launch_was_exe = f.launch == f.exe; // lower(a.launch) == lower(a.exe)
+                    let new_launch = if launch_was_exe { exe_of_window(h) } else { String::new() };
+                    let new_id = if id_was_exe { exe.clone() } else { f.id.clone() };
+                    if launch_was_exe { f.launch = lower(&new_launch); }
+                    f.exe = exe.clone();
+                    f.original_exe = exe.clone();
+                    f.id = new_id.clone();
+                    id = new_id.clone();
+                    atualizado = Some((f.idx, new_launch, id_was_exe, launch_was_exe, new_id));
                     break;
                 }
             }
-            if salvou {
+            if let Some((idx, new_launch, id_was_exe, launch_was_exe, new_id)) = atualizado {
+                if let Some(a) = list().get_mut(idx) {
+                    a.exe = exe.clone();
+                    if id_was_exe { a.id = new_id; }
+                    if launch_was_exe { a.launch = new_launch; }
+                }
                 save();
             }
         }
         // o nosso Ajustes do Sistema fica no ícone do Ajustes do Windows fixado; a Calculadora idem
         if exe.ends_with("\\ajustes.exe") {
-            if let Some(a) = list().iter().find(|a| a.pinned && lower(&a.launch).contains("immersivecontrolpanel")) {
-                id = a.id.clone();
+            if let Some(f) = fixos.iter().find(|a| a.pinned && a.launch.contains("immersivecontrolpanel")) {
+                id = f.id.clone();
             }
         }
         if exe.ends_with("\\calculadora.exe") {
-            if let Some(a) = list().iter().find(|a| a.pinned && lower(&(a.id.clone() + &a.launch)).contains("windowscalculator")) {
-                id = a.id.clone();
+            if let Some(f) = fixos.iter().find(|a| a.pinned && (a.id.clone() + &a.launch).to_lowercase().contains("windowscalculator")) {
+                id = f.id.clone();
             }
         }
         if !found.contains_key(&id) {

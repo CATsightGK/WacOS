@@ -1620,7 +1620,7 @@ unsafe fn sym_peso(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &st
             let ss = ui::d2d().CreateStrokeStyle(&props, None).ok();
             for k in [1.0f32, 0.68, 0.36] {
                 let rr = raio * k - wd / 2.0;
-                let (dx, dy) = (rr * 0.7071, rr * 0.7071);
+                let (dx, dy) = (rr * std::f32::consts::FRAC_1_SQRT_2, rr * std::f32::consts::FRAC_1_SQRT_2);
                 if let Ok(g) = ui::d2d().CreatePathGeometry() {
                     if let Ok(sk) = g.Open() {
                         sk.BeginFigure(pt(cx - dx, cy + dy), D2D1_FIGURE_BEGIN_HOLLOW);

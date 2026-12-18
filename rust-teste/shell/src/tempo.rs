@@ -413,7 +413,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         (seed >> 8) as f32 / 16777216.0
     };
     for _ in 0..520 {
-        let (x, y, sz, ph) = (rnd() * gw, rnd() * gh, 0.5 + rnd() * 1.4, rnd() * 6.28);
+        let (x, y, sz, ph) = (rnd() * gw, rnd() * gh, 0.5 + rnd() * 1.4, rnd() * std::f32::consts::TAU);
         let a = 0.35 + 0.65 * (0.5 + 0.5 * ((now / 900.0) as f32 + ph).sin());
         br.SetColor(&col(0.9, 0.92, 1.0, a * (0.4 + 0.6 * rnd())));
         dc.FillEllipse(&ell(pt(x, y), sz, sz), &br);

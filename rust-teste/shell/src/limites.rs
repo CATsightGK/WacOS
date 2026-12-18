@@ -266,9 +266,8 @@ fn title_reachable(title: &RECT, monitor: &RECT) -> bool {
 /// Deslocamento mínimo para manter um quadro dentro dos limites físicos do monitor. Quando a janela
 /// é maior que o monitor, alinha o início ao limite para manter acessível a barra de título.
 fn keep_inside_monitor(start: i32, end: i32, min: i32, max: i32) -> i32 {
-    if end - start >= max - min {
-        min - start
-    } else if start < min {
+    // janela maior que o monitor ou saindo pela esquerda: alinha o início (mantém a barra de título acessível)
+    if end - start >= max - min || start < min {
         min - start
     } else if end > max {
         max - end

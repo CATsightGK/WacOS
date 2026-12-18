@@ -77,14 +77,14 @@ pub unsafe fn borda(rt: &ID2D1RenderTarget, r: RectF, rad: f32, px: f32, dark: b
             ux = -vx / len;
             uy = -vy / len;
         } else {
-            ux = 0.70711;
-            uy = 0.70711;
+            ux = std::f32::consts::FRAC_1_SQRT_2;
+            uy = std::f32::consts::FRAC_1_SQRT_2;
         }
         kx = cx - ux * (w / 2.0);
         ky = cy - uy * (h / 2.0);
     } else {
-        ux = 0.70711;
-        uy = 0.70711;
+        ux = std::f32::consts::FRAC_1_SQRT_2;
+        uy = std::f32::consts::FRAC_1_SQRT_2;
         kx = r.left;
         ky = r.top;
     }

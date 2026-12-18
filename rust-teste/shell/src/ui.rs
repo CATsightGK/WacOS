@@ -1323,10 +1323,10 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
                 d = d.min(dist[i - w_] + 1.0);
             }
             if x > 0 && y > 0 {
-                d = d.min(dist[i - w_ - 1] + 1.4142);
+                d = d.min(dist[i - w_ - 1] + std::f32::consts::SQRT_2);
             }
             if x + 1 < w_ && y > 0 {
-                d = d.min(dist[i - w_ + 1] + 1.4142);
+                d = d.min(dist[i - w_ + 1] + std::f32::consts::SQRT_2);
             }
             if x == 0 || y == 0 || x + 1 == w_ {
                 d = d.min(1.0);
@@ -1348,10 +1348,10 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
                 d = d.min(dist[i + w_] + 1.0);
             }
             if x + 1 < w_ && y + 1 < h_ {
-                d = d.min(dist[i + w_ + 1] + 1.4142);
+                d = d.min(dist[i + w_ + 1] + std::f32::consts::SQRT_2);
             }
             if x > 0 && y + 1 < h_ {
-                d = d.min(dist[i + w_ - 1] + 1.4142);
+                d = d.min(dist[i + w_ - 1] + std::f32::consts::SQRT_2);
             }
             if y + 1 == h_ || x == 0 {
                 d = d.min(1.0);
@@ -1475,7 +1475,7 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
                 nx /= nl;
                 ny /= nl;
             }
-            let key = (-(nx + ny) * 0.70711).max(0.0);
+            let key = (-(nx + ny) * std::f32::consts::FRAC_1_SQRT_2).max(0.0);
             let mut rim = if d <= 1.2 * s { 0.22 + 0.22 * key } else { 0.0 };
             rim += (-(d - 1.0).max(0.0) / (1.0 * s)).exp() * 0.10 * key;
             let rim = rim.clamp(0.0, 0.5);
@@ -1513,8 +1513,8 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
             nx /= nl;
             ny /= nl;
         }
-        let key = (-(nx + ny) * 0.70711).max(0.0);
-        let fill = ((nx + ny) * 0.70711).max(0.0) * 0.5;
+        let key = (-(nx + ny) * std::f32::consts::FRAC_1_SQRT_2).max(0.0);
+        let fill = ((nx + ny) * std::f32::consts::FRAC_1_SQRT_2).max(0.0) * 0.5;
         let edge = (-(d - 1.0).max(0.0) / (2.2 * s)).exp();
         let rim = ((if d <= 1.3 * s { 0.70 } else { 0.0 }) + edge * (0.30 + 0.70 * (key + fill).powf(1.5))).clamp(0.0, 1.0);
         let yy = y as f32 / h as f32;

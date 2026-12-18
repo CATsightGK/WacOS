@@ -2726,7 +2726,7 @@ fn paint_leopard() {
         push_op(&dc, fade, None);
         thread_local!(static TFS: (IDWriteTextFormat, IDWriteTextFormat, IDWriteTextFormat) = {
             let h = ui::format_face("Lucida Sans Unicode", 11.0, DWRITE_FONT_WEIGHT_NORMAL);
-            unsafe { let _ = comum::cjk::alinhar(&h, DWRITE_TEXT_ALIGNMENT_TRAILING); }
+            let _ = comum::cjk::alinhar(&h, DWRITE_TEXT_ALIGNMENT_TRAILING);
             let all = (ui::format_face("Lucida Sans Unicode", 13.0, DWRITE_FONT_WEIGHT_BOLD), ui::format_face("Lucida Sans Unicode", 12.0, DWRITE_FONT_WEIGHT_NORMAL), h);
             unsafe {
                 for f in [&all.0, &all.1, &all.2] {
@@ -3339,7 +3339,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                 if edit {
                     // balança uns 2 graus, cada um no seu ritmo, como no Launchpad
                     let tt = ((anim::now() - st.edit_at) / 1000.0) as f32;
-                    let ang = 2.0 * (tt * 6.2832 * 3.4 + i as f32 * 1.7).sin();
+                    let ang = 2.0 * (tt * std::f32::consts::TAU * 3.4 + i as f32 * 1.7).sin();
                     dc.SetTransform(&mat::mul(&mat::rot(ang, cx, (ir.top + ir.bottom) / 2.0), &b0));
                 }
                 if let Some(m) = &med {

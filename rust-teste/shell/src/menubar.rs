@@ -184,8 +184,6 @@ struct St {
     fs_mon: HMONITOR,
     /// os outros monitores com um app em tela cheia (fs_mon é o da ativa); true: o ponteiro no topo mostra a barra
     fs_outras: Vec<(HMONITOR, bool)>,
-    /// Launchpad do MyDockFinder: a barra fica visível, mas atrás do painel dele; não é SW_HIDE
-    mdf_lp_on: bool,
     overview_mon: HMONITOR,
     fs_revela: bool,
     /// barra_ocultar_maximizada: monitor da janela maximizada na frente (nulo: nenhuma)
@@ -228,7 +226,6 @@ fn s() -> &'static mut St {
         fs_on: false,
         fs_mon: HMONITOR::default(),
         fs_outras: Vec::new(),
-        mdf_lp_on: false,
         overview_mon: HMONITOR::default(),
         fs_revela: false,
         max_mon: HMONITOR::default(),
@@ -2235,7 +2232,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
                 let Some(battery) = st.battery else { continue };
                 let pct = battery.percent;
                 let inside = estilo == EstiloBateria::Interno;
-                let body_width = if inside { 25.0 } else if (!liquid::on() && !liquid::leopard()) { 21.0 } else { 22.0 }; // Sequoia: 22 com o contorno
+                let body_width = if inside { 25.0 } else if !liquid::on() && !liquid::leopard() { 21.0 } else { 22.0 }; // Sequoia: 22 com o contorno
                 let label = (estilo == EstiloBateria::Separado).then(|| format!("{pct}%"));
                 let icon_width = body_width + 3.5;
                 let bx = slot(largura_bateria(&tf_n), Kind::Batt, 0, &mut r);
@@ -2860,7 +2857,7 @@ fn render_principal() {
 fn largura_bateria(tf: &IDWriteTextFormat) -> f32 {
     let estilo = EstiloBateria::ler(&shell::setting(BARRA_BATERIA_ESTILO, ""), liquid::golden());
     // Sequoia: a ponta vai até 3 pt depois do corpo (draw_battery); a caixa fica justa, como os símbolos
-    let icon_width = (if estilo == EstiloBateria::Interno { 25.0 } else if (!liquid::on() && !liquid::leopard()) { 21.0 } else { 22.0 }) + if tema_seq() { 3.0 } else { 3.5 };
+    let icon_width = (if estilo == EstiloBateria::Interno { 25.0 } else if !liquid::on() && !liquid::leopard() { 21.0 } else { 22.0 }) + if tema_seq() { 3.0 } else { 3.5 };
     if estilo == EstiloBateria::Separado {
         icon_width + 4.0 + ui::text_width(tf, &format!("{}%", s().st.battery.map_or(0, |battery| battery.percent))).ceil()
     } else {
@@ -4263,18 +4260,10 @@ pub fn set_fullscreen(on: bool, mon: HMONITOR, janela: HWND) {
     if s().bar.0.is_null() {
         return;
     }
-    // MyDockFinder's Launchpad is a topmost tool window, not a real full-screen app. Do not hide
-    // the menu bar: SW_HIDE discards its cached DC and caused the text/UI to disappear when the
-    // Launchpad closed. Leave the z-order alone too — the Launchpad covers the bar naturally
-    // (build71 behavior). Moving the bar to HWND_BOTTOM here made it lose input after closing.
-    let mdf_lp = on && crate::mydockfinder::launchpad_on(mon).is_some();
-    s().mdf_lp_on = mdf_lp;
+    // O Launchpad do MyDockFinder é excluído em principal::is_fullscreen() (raiz), como no
+    // build71: nunca chega aqui como "tela cheia", então a barra só é coberta, nunca escondida.
     let mut rev = false;
     unsafe {
-        if mdf_lp {
-            return;
-        }
-
         if on && !mon.0.is_null() && !bloqueio::active() && shell::setting("barra_tela_cheia", "1") == "1" {
             // o app em tela cheia, mesmo com o foco em outro monitor (issue #126)
             rev = !janela_de_jogo(if janela.0.is_null() { GetForegroundWindow() } else { janela });

@@ -2910,7 +2910,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         let e = 1.0 - (1.0 - u) * (1.0 - u);
         let (r_, alpha) = (tile * (0.30 + 0.55 * e), (1.0 - u) * (1.0 - u));
         for kk in 0..7 {
-            let ang = kk as f32 * 6.2832 / 7.0 + 0.4;
+            let ang = kk as f32 * std::f32::consts::TAU / 7.0 + 0.4;
             let r = tile * (0.10 + 0.42 * e);
             let (px2, py2) = (st.poof.x + ang.cos() * r, st.poof.y + ang.sin() * r * 0.8);
             let pr = r_ * (0.42 + 0.10 * ((kk * 37) % 5) as f32 / 4.0);
