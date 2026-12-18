@@ -15,9 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
-use comum::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use comum::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use comum::windows::Win32::UI::Shell::*;
-use comum::windows::Win32::UI::WindowsAndMessaging::*;
+use comum::windows::Win32::UI::WindowsAndMessaging::{
+    *, SystemParametersInfoW, SPI_SETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
 
 use crate::{log, menubar, mydockfinder, shell};
 
@@ -75,7 +77,36 @@ unsafe fn setpos(h: HWND) -> bool {
     };
     SHAppBarMessage(ABM_QUERYPOS, &mut d);
     SHAppBarMessage(ABM_SETPOS, &mut d);
+    // O Explorer às vezes só recalcula a área quando outro AppBar (MDF) se re-registra;
+    // até lá o topo fica em 0 e a barra fica coberta. Corrige uma vez, em silêncio, sem
+    // broadcast — não é um laço de disputa, só fecha a janela de inicialização.
+    bootstrap_work_area(hm, topo);
     true
+}
+
+/// Só na transição para o modo AppBar: alinha a área de trabalho com a faixa que acabou
+/// de ser registrada caso o Explorer ainda não tenha recalculado. Sem SENDCHANGE e sem
+/// aviso às janelas; o Explorer passa a ser o dono da área logo em seguida.
+fn bootstrap_work_area(hm: HMONITOR, topo: i32) {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(hm, &mut mi) }.as_bool() {
+        return;
+    }
+    let quero = mi.rcMonitor.top + topo;
+    if mi.rcWork.top >= quero {
+        return;
+    }
+    let mut want = mi.rcWork;
+    want.top = quero;
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut want as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    log!("appbar: área de trabalho alinhada ao topo no registro ({})", quero);
 }
 
 unsafe fn register(h: HWND) {
