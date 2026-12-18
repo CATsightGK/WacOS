@@ -4129,6 +4129,19 @@ fn todas() -> Vec<HWND> {
     all.extend(s().extras.iter().copied());
     all
 }
+/// A barra é pintada por `render()` (BitBlt de um DC próprio), não pelo WM_PAINT automático do
+/// Windows. Enquanto a janela fica `SW_HIDE` (app em tela cheia, Launchpad do MyDockFinder,
+/// overview), o Windows descarta o conteúdo do DC. Voltar com `ShowWindow` sozinho deixa a janela
+/// visível mas vazia — sumiam a fonte e a UI, às vezes só os ícones voltavam. Forçar o repaint aqui
+/// (na thread da janela, via WM_PAINT) garante que o conteúdo seja redesenhado ao reaparecer.
+/// `UpdateWindow` sincroniza: manda WM_PAINT agora, antes de qualquer outro hide/show da sequência.
+unsafe fn repaint(b: HWND) {
+    if b.0.is_null() || !IsWindow(b).as_bool() {
+        return;
+    }
+    let _ = InvalidateRect(b, None, false);
+    let _ = UpdateWindow(b);
+}
 pub fn set_overview(mon: HMONITOR) {
     let old = std::mem::replace(&mut s().overview_mon, mon);
     if old == mon {
@@ -4143,6 +4156,9 @@ pub fn set_overview(mon: HMONITOR) {
             if screen == old || screen == mon {
                 let hide = escondida(bar, screen);
                 let _ = ShowWindow(bar, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                if !hide {
+                    repaint(bar); // SW_HIDE descartou o DC: redesenha ao sair do overview
+                }
                 sync_vidro(bar);
             }
         }
@@ -4164,6 +4180,7 @@ fn revela(on: bool) {
             let _ = ShowWindow(b, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
             if !hide {
                 let _ = SetWindowPos(b, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                repaint(b); // SW_HIDE descartou o DC: redesenha ao revelar
             }
         }
     }
@@ -4269,6 +4286,7 @@ pub fn set_fullscreen(on: bool, mon: HMONITOR, janela: HWND) {
             let _ = ShowWindow(b, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
             if !hide {
                 let _ = SetWindowPos(b, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                repaint(b); // SW_HIDE descartou o DC: redesenha fonte/UI ao voltar da tela cheia
             }
         }
         shell::devolve_alheias(&alheias);
