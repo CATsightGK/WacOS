@@ -31,6 +31,39 @@ unsafe fn tira_recorte(h: HWND) {
         let _ = SetWindowRgn(h, HRGN::default(), true);
     }
 }
+/// parte da janela que pode pintar: a interseção com a área de trabalho, em coordenadas da janela
+fn recorte_relativo(wr: RECT, wa: RECT) -> RECT {
+    RECT {
+        left: (wa.left - wr.left).max(0),
+        top: (wa.top - wr.top).max(0),
+        right: (wa.right - wr.left).min(wr.right - wr.left),
+        bottom: (wa.bottom - wr.top).min(wr.bottom - wr.top),
+    }
+}
+/// recorta uma maximizada que insiste em ficar por cima da barra (o Chromium ignora SetWindowPos aqui)
+unsafe fn recortar(h: HWND, rel: RECT) -> bool {
+    if rel.right <= rel.left || rel.bottom <= rel.top {
+        return false;
+    }
+    let k = h.0 as isize;
+    let mut l = RECORTADAS.lock().unwrap();
+    if l.iter().any(|(x, r)| *x == k && *r == rel) {
+        return true; // já está recortada assim
+    }
+    let nossa = l.iter().any(|(x, _)| *x == k);
+    let mut bx = RECT::default();
+    if !nossa && GetWindowRgnBox(h, &mut bx).0 != 0 {
+        return false; // região de dentro do app: não mexemos
+    }
+    if l.len() > 64 {
+        l.clear();
+    }
+    l.retain(|(x, _)| *x != k);
+    l.push((k, rel));
+    drop(l);
+    let _ = SetWindowRgn(h, CreateRectRgn(rel.left, rel.top, rel.right, rel.bottom), true);
+    true
+}
 struct S {
     hook_move: HWINEVENTHOOK,
     hook_show: HWINEVENTHOOK,
@@ -245,7 +278,7 @@ fn keep_inside_monitor(start: i32, end: i32, min: i32, max: i32) -> i32 {
 }
 #[cfg(test)]
 mod tests {
-    use super::{keep_inside_monitor, title_reachable, RECT};
+    use super::{keep_inside_monitor, recorte_relativo, title_reachable, RECT};
 
     #[test]
     fn partially_offscreen_windows_keep_the_user_position() {
@@ -269,6 +302,24 @@ mod tests {
     #[test]
     fn oversized_window_keeps_its_leading_edge_reachable() {
         assert_eq!(keep_inside_monitor(80, 1080, 100, 900), 20);
+    }
+
+    #[test]
+    fn maximized_window_over_menu_bar_is_clipped_to_work_area() {
+        // janela maximizada contra a tela inteira, com a barra de 45 px reservada
+        let wr = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        let wa = RECT { left: 0, top: 45, right: 2560, bottom: 1496 };
+        assert_eq!(recorte_relativo(wr, wa), RECT { left: 0, top: 45, right: 2560, bottom: 1496 });
+    }
+
+    #[test]
+    fn clipping_does_not_extend_past_the_window_and_handles_negative_edges() {
+        let wr = RECT { left: -8, top: -8, right: 2568, bottom: 1504 };
+        let wa = RECT { left: 0, top: 45, right: 2560, bottom: 1496 };
+        assert_eq!(recorte_relativo(wr, wa), RECT { left: 8, top: 53, right: 2568, bottom: 1504 });
+        // janela já dentro da área: nada é recortado
+        let wr2 = RECT { left: 0, top: 45, right: 800, bottom: 600 };
+        assert_eq!(recorte_relativo(wr2, wa), RECT { left: 0, top: 0, right: 800, bottom: 555 });
     }
 }
 unsafe extern "system" fn on_move_end(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
@@ -489,26 +540,13 @@ pub fn maximizada(h: HWND) {
             }
             // o Chromium ignora o SetWindowPos numa maximizada: em vez de mover, recorta a janela na área de trabalho (a faixa
             // de fora deixa de ser desenhada; o conteúdo continua igual)
-            let rel = RECT { left: (wa.left - wr.left).max(0), top: (wa.top - wr.top).max(0), right: (wa.right - wr.left).min(wr.right - wr.left), bottom: (wa.bottom - wr.top).min(wr.bottom - wr.top) };
-            let mut l = RECORTADAS.lock().unwrap();
-            if l.iter().any(|(x, r)| *x == k && *r == rel) {
-                return;
+            let rel = recorte_relativo(wr, wa);
+            if recortar(h, rel) {
+                log!("limites: maximizada '{}' pintava fora da área de trabalho: recortada nela", shell::class_name(h));
             }
-            let nossa = l.iter().any(|(x, _)| *x == k);
-            let mut bx = RECT::default();
-            if !nossa && GetWindowRgnBox(h, &mut bx).0 != 0 {
-                return; // a janela já tem uma região do próprio app
-            }
-            if l.len() > 64 {
-                l.clear();
-            }
-            l.retain(|(x, _)| *x != k);
-            l.push((k, rel));
-            drop(l);
-            let _ = SetWindowRgn(h, CreateRectRgn(rel.left, rel.top, rel.right, rel.bottom), true);
-            log!("limites: maximizada '{}' pintava fora da área de trabalho: recortada nela", shell::class_name(h));
             return;
         } else if fb.top >= wa.top - borda && fb.bottom <= wa.bottom + borda {
+            tira_recorte(h);
             return;
         }
         if st.feitas.len() > 64 {
@@ -524,7 +562,13 @@ pub fn maximizada(h: HWND) {
         }
         if a.1 >= 3 || (a.1 > 0 && a.0 == wr) {
             st.feitas.push(k);
-            log!("limites: maximizada '{}' fica onde o programa quer (insistiu)", shell::class_name(h));
+            // Electron/Chromium costumam ignorar SetWindowPos na maximizada. Sem o recorte, a janela
+            // continuava pintando por cima da barra de menus mesmo depois de a área voltar ao normal.
+            if recortar(h, recorte_relativo(wr, wa)) {
+                log!("limites: maximizada '{}' ignorou o reposicionamento; recortada na área de trabalho", shell::class_name(h));
+            } else {
+                log!("limites: maximizada '{}' fica onde o programa quer (insistiu)", shell::class_name(h));
+            }
             return;
         }
         *a = (wr, a.1 + 1, now);

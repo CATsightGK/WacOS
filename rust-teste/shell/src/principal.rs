@@ -113,7 +113,7 @@ fn register_work_area_retry(state: &mut WorkAreaRetry, now: u32, target: RECT) -
     }
     state.paused_until = now.wrapping_add(PAUSE_MS);
     state.repeated = 0;
-    log!("área de trabalho: outro componente está revertendo a mesma faixa; pausando correções por {} s para evitar reposicionar janelas repetidamente", PAUSE_MS / 1000);
+    log!("área de trabalho: outro componente está revertendo a mesma faixa; suspendendo avisos às janelas por {} s (a reserva continua aplicada)", PAUSE_MS / 1000);
     false
 }
 fn work_area_retry_allowed(now: u32, target: RECT) -> bool {
@@ -1770,9 +1770,9 @@ pub fn apply_work_area() -> bool {
     struct ApplyState {
         changed: bool,
         retry_checked: bool,
-        retry_allowed: bool,
+        notify_allowed: bool,
     }
-    let mut state = ApplyState { changed: false, retry_checked: false, retry_allowed: false };
+    let mut state = ApplyState { changed: false, retry_checked: false, notify_allowed: false };
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(hm, &mut mi).as_bool() {
@@ -1789,12 +1789,11 @@ pub fn apply_work_area() -> bool {
         }
         let state = &mut *(l.0 as *mut ApplyState);
         if !state.retry_checked {
-            state.retry_allowed = work_area_retry_allowed(GetTickCount(), want);
+            state.notify_allowed = work_area_retry_allowed(GetTickCount(), want);
             state.retry_checked = true;
         }
-        if !state.retry_allowed {
-            return TRUE;
-        }
+        // A reserva da barra nunca fica desligada: pausar a correção deixava a área de trabalho
+        // sem os 45 px do topo e as maximizadas passavam por cima da barra de menus.
         log!("área de trabalho estava {},{}-{},{}; agora {},{}-{},{}", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
         // sem SPIF_SENDCHANGE: o aviso geral fazia o Explorador recalcular e desfazer
         let ok = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut want as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -1811,6 +1810,11 @@ pub fn apply_work_area() -> bool {
     }
     if !state.changed {
         return false;
+    }
+    if !state.notify_allowed {
+        // A faixa voltou a ser nossa. Durante uma sequência de reversões, não pedir a todas as
+        // maximizadas que se reposicionem de novo a cada troca evita o vaivém da barra e das janelas.
+        return true;
     }
     // avisa só as janelas dos apps: o DefWindowProc reencaixa as maximizadas na área nova
     unsafe extern "system" fn cb2(h: HWND, _: LPARAM) -> BOOL {
