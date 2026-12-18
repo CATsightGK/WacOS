@@ -1646,6 +1646,14 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         if !GetMonitorInfoW(hm, &mut mi).as_bool() {
             return RECT::default();
         }
+        // Com a barra registrada como AppBar, o rcWork que o Explorer calcula já inclui a
+        // reserva do topo e a faixa do MDF. Usá-lo evita descontar a barra duas vezes.
+        if crate::appbar::is_active() {
+            let r = mi.rcWork;
+            if r.right - r.left > 200 && r.bottom - r.top > 200 {
+                return r;
+            }
+        }
         let mut want = mi.rcMonitor;
         want.top += menubar::reserved_on(hm);
         if dock::on_monitor(hm) {
@@ -1767,6 +1775,12 @@ pub fn apply_work_area() -> bool {
     if QUITTING.load(Ordering::Relaxed) || shell::foto() {
         return false;
     }
+    // Enquanto a barra é AppBar do topo (MyDockFinder ativo), o Explorer é o único dono da área
+    // de trabalho: ele soma a nossa faixa e a do MDF. Escrever SPI_SETWORKAREA aqui criaria uma
+    // segunda autoridade e o vaivém voltaria. Limites/central leem a área real via work_area_for.
+    if crate::appbar::is_active() {
+        return false;
+    }
     struct ApplyState {
         changed: bool,
         retry_checked: bool,
@@ -1839,6 +1853,7 @@ fn restore() {
     if QUITTING.swap(true, Ordering::Relaxed) {
         return;
     }
+    crate::appbar::stop(); // devolve a borda do topo ao Explorer antes de sair
     para_vigia_teclado();
     tray::stop();
     menus::stop();
@@ -2582,7 +2597,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         refresh_after_session_change();
         crate::limites::reconferir_todas();
     }
-    if m == WM_SETTINGCHANGE && w_.0 == SPI_SETWORKAREA.0 as usize && !QUITTING.load(Ordering::Relaxed) {
+    if m == WM_SETTINGCHANGE && w_.0 == SPI_SETWORKAREA.0 as usize && !QUITTING.load(Ordering::Relaxed) && !crate::appbar::is_active() {
         // outro programa devolveu a área de trabalho para a tela inteira: corrige uma vez por segundo no máximo;
         // o timer periódico também recupera o estado quando o Explorer ainda está atualizando a barra
         static WIN: AtomicU32 = AtomicU32::new(0);
@@ -2957,6 +2972,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     }
                     check_fullscreen();
                     hide_taskbars();
+                    crate::appbar::sync(); // AppBar do topo enquanto o MyDockFinder está ativo
                     apply_work_area();
                     if shell::setting("finder_reserva", "1") == "1" {
                         ensure_reserve();

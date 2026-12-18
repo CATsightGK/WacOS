@@ -3924,7 +3924,12 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             let _ = PostMessageW(s().bar, WM_BARDISPLAYS, WPARAM(0), LPARAM(0));
             return LRESULT(0);
         }
-        _ => {}
+        _ => {
+            // AppBar do topo (compatibilidade MyDockFinder): o Explorer pede ABN_POSCHANGED
+            if h == s().bar && crate::appbar::on_message(h, m, w_) {
+                return LRESULT(0);
+            }
+        }
     }
     DefWindowProcW(h, m, w_, l)
 }

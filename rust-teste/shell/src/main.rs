@@ -20,6 +20,7 @@ mod projetar; // Win+P -> projetar no menu do Mac (projetar_mac=1)
 mod winx; // Win+X -> o menu do Mac com os mesmos itens (winx_mac=1)
 mod executar; // a Executar (Win+R) do Windows no visual do Mac (executar_mac=1)
 mod apps;
+mod appbar; // AppBar do topo enquanto o MyDockFinder está ativo (compatibilidade de área de trabalho)
 mod atalhos;
 mod bloqueio;
 mod bloqueio_midia;
