@@ -126,6 +126,9 @@ pub(crate) struct DesktopScene {
     window: Window,
     thumbnail: Thumbnail,
     _wallpaper: Option<Thumbnail>,
+    /// Wallpaper Engine/Touhou 之类把动态壁纸挂在可见的 WorkerW 里；桌面的
+    /// thumbnail 不含它，单独叠一层，否则 Central 的折射会采样到黑色（大黑影）。
+    _live_wallpaper: Option<Thumbnail>,
     update: UpdateScene,
     compositor: Compositor,
     device: IDCompositionDevice2,
@@ -219,6 +222,13 @@ impl DesktopScene {
             target.SetRoot(&root)?;
             let dll = GetModuleHandleW(w!("dwmapi.dll"))?;
             let wallpaper = wallpaper_visual(window.0, &desktop, &root, dll, monitor)?;
+            // WorkerW do Wallpaper Engine: thumbnail próprio, atrás da mesa.
+            // Registado depois para ficar abaixo no z-order do compositor.
+            let live_wallpaper = if wallpaper.is_some() {
+                live_wallpaper_visual(window.0, &desktop, &root, dll, monitor)?
+            } else {
+                None
+            };
             let create: CreateScene = std::mem::transmute(
                 GetProcAddress(dll, PCSTR(163usize as *const u8)).ok_or(Error::from(E_NOTIMPL))?,
             );
@@ -325,6 +335,7 @@ impl DesktopScene {
                 window,
                 thumbnail,
                 _wallpaper: wallpaper,
+                _live_wallpaper: live_wallpaper,
                 update,
                 compositor,
                 device,
@@ -546,6 +557,74 @@ unsafe fn wallpaper_visual(
     let visual = IDCompositionVisual::from_raw(raw);
     root.AddVisual(&visual, true, None)?;
     Ok(Some(thumbnail))
+}
+
+/// Wallpaper Engine e papéis animados parecidos penduram a janela do vídeo num
+/// WorkerW visível abaixo da mesa. O thumbnail da mesa não a inclui: sem esta
+/// camada a Central refrata preto onde devia estar o papel (sombra enorme).
+unsafe fn live_wallpaper_visual(
+    host: HWND,
+    device: &IDCompositionDesktopDevice,
+    root: &IDCompositionVisual2,
+    dll: HMODULE,
+    monitor: RECT,
+) -> Result<Option<Thumbnail>> {
+    let Some(address) = GetProcAddress(dll, PCSTR(147usize as *const u8)) else {
+        return Ok(None);
+    };
+    let create: CreateThumbnail = std::mem::transmute(address);
+
+    struct Find { monitor: RECT, found: Option<HWND> }
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        let state = &mut *(data.0 as *mut Find);
+        if !IsWindowVisible(h).as_bool() || crate::shell::class_name(h) != "WorkerW" {
+            return TRUE;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() { return TRUE; }
+        let w = r.right - r.left;
+        let hh = r.bottom - r.top;
+        let mw = state.monitor.right - state.monitor.left;
+        let mh = state.monitor.bottom - state.monitor.top;
+        // WorkerW de 135x37 é auxiliar do Windows; o do Wallpaper Engine cobre o monitor.
+        if mw > 0 && mh > 0 && w * 3 >= mw * 2 && hh * 3 >= mh * 2 {
+            state.found = Some(h);
+            return FALSE;
+        }
+        TRUE
+    }
+    let mut find = Find { monitor, found: None };
+    unsafe { EnumWindows(Some(visit), LPARAM(&mut find as *mut _ as isize))?; }
+    let Some(source) = find.found else { return Ok(None); };
+
+    let mut bounds = RECT::default();
+    GetWindowRect(source, &mut bounds)?;
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE
+            | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY
+            | 0x04000000,
+        rcDestination: RECT {
+            left: 0, top: 0,
+            right: monitor.right - monitor.left,
+            bottom: monitor.bottom - monitor.top,
+        },
+        rcSource: RECT {
+            left: monitor.left - bounds.left,
+            top: monitor.top - bounds.top,
+            right: monitor.right - bounds.left,
+            bottom: monitor.bottom - bounds.top,
+        },
+        opacity: 255,
+        fVisible: TRUE,
+        fSourceClientAreaOnly: FALSE,
+    };
+    let (mut raw, mut id) = (std::ptr::null_mut(), 0);
+    create(host, source, 2, &props, device.as_raw(), &mut raw, &mut id).ok()?;
+    if raw.is_null() { return Err(Error::from(E_FAIL)); }
+    let visual = IDCompositionVisual::from_raw(raw);
+    // TRUE fica abaixo dos irmãos: esta camada é o papel, atrás da mesa.
+    root.AddVisual(&visual, true, None)?;
+    Ok(Some(Thumbnail(id)))
 }
 
 impl Drop for DesktopScene {
