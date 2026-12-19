@@ -140,3 +140,27 @@ the transition epoch checks.
 `WACOS_CC_REOPEN_PROBE=1` enables read-only `ShellCentralProbeState` IPC for
 full-shell timing checks (state, lifecycle timestamps and capture identity).
 It is disabled by default and does not expose captured pixels.
+
+
+Motion uses critically damped springs for control entry, optical materialisation
+and expanded-card geometry. Opening settles within 320 ms. Text starts eight
+milliseconds after the glass, with the same spring response. Dismissal preserves
+the interrupted material value and velocity and reaches full transparency at
+267 ms. These are tuned approximations of Apple's published motion principles,
+not measured macOS constants. The validated-frame and transparent-commit gates
+remain in effect.
+
+Live Golden Gate controls draw their optical bitmap and ink in one Composition
+drawing surface and one EndDraw. The original transparent control HWND remains
+responsible for hit testing. Pending capture retains the whole previously drawn
+frame, including labels, rather than advancing ink independently of the glass.
+Fallback and photo rendering keep their existing surface paths.
+
+
+
+An optional process-only WACOS_CC_SYMBOLS_DIR directory supplies local SVG
+symbols by the existing control symbol names. It takes precedence over the
+installed symbol set. Missing files retain the existing icon. External icon
+files and fonts are not bundled with the shell or added to Git.
+
+Local icon overrides also accept PNG alpha masks. They retain the original image shape, use the existing control tint and opacity, and remain cached with the drawing device.

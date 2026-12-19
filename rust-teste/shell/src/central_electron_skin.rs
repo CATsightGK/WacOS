@@ -256,10 +256,84 @@ unsafe fn draw_font_symbol(dc:&ID2D1DeviceContext,name:&str,r:RectF,color:Cor)->
     })
 }
 
+// Arquivos opcionais escolhidos pelo usuário, somente neste processo.
+// A fonte e seus contornos não são incorporados nem distribuídos pelo Shell.
+thread_local! {
+    static LOCAL_ICONS:std::cell::RefCell<HashMap<String,Option<String>>>=std::cell::RefCell::new(HashMap::new());
+}
+fn local_icon_source(name:&str)->Option<String> {
+    if !name.chars().all(|c|c.is_ascii_alphanumeric() || c=='.' || c=='_'){return None;}
+    LOCAL_ICONS.with(|cache|cache.borrow_mut().entry(name.to_string()).or_insert_with(||{
+        let dir=std::env::var_os("WACOS_CC_SYMBOLS_DIR")?;
+        std::fs::read_to_string(std::path::PathBuf::from(dir).join(format!("{name}.svg"))).ok()
+    }).clone())
+}
+// Alguns símbolos do sistema não fazem parte da fonte pública. A imagem
+// original pode ser fornecida localmente; só seu alfa vira máscara de tinta.
+struct RasterIconCache {
+    target:ID2D1DeviceContext,
+    bitmaps:HashMap<(String,u32),Option<(ID2D1Bitmap,u32,u32)>>,
+}
+thread_local! {
+    static LOCAL_RASTERS:std::cell::RefCell<Option<RasterIconCache>>=const {std::cell::RefCell::new(None)};
+}
+unsafe fn draw_local_raster(dc:&ID2D1DeviceContext,name:&str,r:RectF,color:Cor)->bool {
+    let Some(dir)=std::env::var_os("WACOS_CC_SYMBOLS_DIR") else{return false;};
+    if !name.chars().all(|c|c.is_ascii_alphanumeric() || c=='.' || c=='_'){return false;}
+    let byte=|v:f32|(v.clamp(0.0,1.0)*255.0).round() as u32;
+    let rgba=(byte(color.r)<<24)|(byte(color.g)<<16)|(byte(color.b)<<8)|byte(color.a);
+    LOCAL_RASTERS.with(|cache|{
+        let mut cache=cache.borrow_mut();
+        if cache.as_ref().is_none_or(|cache|cache.target!=*dc) {
+            *cache=Some(RasterIconCache{target:dc.clone(),bitmaps:HashMap::new()});
+        }
+        let cache=cache.as_mut().unwrap();
+        if cache.bitmaps.len()>=128 {cache.bitmaps.clear();}
+        let bitmap=cache.bitmaps.entry((name.to_string(),rgba)).or_insert_with(||{
+            let file=std::path::PathBuf::from(&dir).join(format!("{name}.png"));
+            let mut img=ui::load_photo(file.to_str()?,512)?;
+            for pixel in img.px.chunks_exact_mut(4) {
+                let alpha=pixel[3] as f32/255.0*color.a.clamp(0.0,1.0);
+                pixel.copy_from_slice(&[(color.b.clamp(0.0,1.0)*alpha*255.0).round() as u8,
+                    (color.g.clamp(0.0,1.0)*alpha*255.0).round() as u8,
+                    (color.r.clamp(0.0,1.0)*alpha*255.0).round() as u8,(alpha*255.0).round() as u8]);
+            }
+            let props=D2D1_BITMAP_PROPERTIES{pixelFormat:D2D1_PIXEL_FORMAT{
+                format:comum::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode:D2D1_ALPHA_MODE_PREMULTIPLIED},dpiX:96.0,dpiY:96.0};
+            let target:ID2D1RenderTarget=dc.cast().ok()?;
+            let bitmap=target.CreateBitmap(D2D_SIZE_U{width:img.w,height:img.h},
+                Some(img.px.as_ptr().cast()),img.w*4,&props).ok()?;
+            Some((bitmap,img.w,img.h))
+        });
+        let Some((bitmap,w,h))=bitmap else{return false;};
+        let k=((r.right-r.left)/(*w as f32)).min((r.bottom-r.top)/(*h as f32))/1.17;
+        if !k.is_finite() || k<=0.0{return false;}
+        let (w,h)=(*w as f32*k,*h as f32*k);
+        let (cx,cy)=((r.left+r.right)*0.5,(r.top+r.bottom)*0.5);
+        dc.DrawBitmap(&*bitmap,Some(&rf(cx-w*0.5,cy-h*0.5,cx+w*0.5,cy+h*0.5)),1.0,D2D1_INTERPOLATION_MODE_LINEAR,None,None);
+        true
+    })
+}
 /// False means no Electron icon/native SVG support, so caller can retain its existing icon fallback.
 pub unsafe fn draw_icon(dc: &ID2D1DeviceContext, name: &str, r: RectF, color: Cor) -> bool {
-    if draw_font_symbol(dc,name,r,color) {return true}
-    let Some((source,width))=icon_source(name) else { return false };
+    if draw_local_raster(dc,name,r,color){return true;}
+    let local=local_icon_source(name);
+    // Usa os contornos SF já instalados sem redesenhá-los ou engrossar o traço.
+    // Nomes antigos do catálogo continuam válidos para os layouts salvos.
+    let symbol=match name {
+        "proprio.airdrop"|"sharing"=>"dot.radiowaves.left.and.right",
+        "battery.25"=>"battery.25percent",
+        other=>other,
+    };
+    if local.is_none() && !symbol.starts_with("proprio.") {
+        if let (Ok(target),Ok(brush))=(dc.cast::<ID2D1RenderTarget>(),dc.CreateSolidColorBrush(&color,None)) {
+            if comum::simbolo::draw_camadas(&target,symbol,r,&brush.cast().unwrap(),&[],0.45) {return true;}
+        }
+    }
+    if local.is_none() && draw_font_symbol(dc,name,r,color) {return true}
+    let (source,width)=if local.is_some(){("",24.0)}
+        else {let Some(icon)=icon_source(name) else{return false;};icon};
     let Ok(target)=dc.cast::<ID2D1DeviceContext5>() else { return false };
     let byte=|v:f32| (v.clamp(0.0,1.0)*255.0).round() as u32;
     let rgba=(byte(color.r)<<24)|(byte(color.g)<<16)|(byte(color.b)<<8)|byte(color.a);
@@ -270,7 +344,10 @@ pub unsafe fn draw_icon(dc: &ID2D1DeviceContext, name: &str, r: RectF, color: Co
         if let Some(document)=cache.documents.get(&key) { return Some(document.clone()) }
         let ink=format!("#{:06x}",rgba>>8);
         let source=source.replace("currentColor",&ink);
-        let xml=format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="24" viewBox="0 0 {width} 24" fill="{ink}" opacity="{}">{source}</svg>"#,color.a.clamp(0.0,1.0));
+        let builtin=format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="24" viewBox="0 0 {width} 24" fill="{ink}" opacity="{}">{source}</svg>"#,color.a.clamp(0.0,1.0));
+        let xml=local.as_ref().map(|svg|svg.replace("currentColor",&ink)
+            .replace("<svg ",&format!("<svg opacity=\"{}\" ",color.a.clamp(0.0,1.0))))
+            .unwrap_or(builtin);
         let stream=SHCreateMemStream(Some(xml.as_bytes()))?;
         let document=target.CreateSvgDocument(&stream,D2D_SIZE_F{width,height:24.0}).ok()?;
         if cache.documents.len()>=128 { cache.documents.clear(); }

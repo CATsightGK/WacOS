@@ -972,6 +972,23 @@ impl Renderer {
             true,
         )?;
         let (_, _, fresh) = self.readback()?;
+        let mut entry_samples=Vec::new();
+        for ms in [0.0,16.0,48.0,96.0,160.0,240.0,320.0] {
+            let e=crate::anim::control_entry(ms);
+            self.motion=crate::anim::ControlExit{face:e.glass,rim:e.glass,ink:e.ink,
+                zone:e.zone,optical:e.glass,coating:e.glass,dissolve:1.0-e.glass,
+                ..Default::default()};
+            self.render(&format!("probe-entry-{ms}"),None,w,h,dpr,&deformed,group,0.0,dark,amount,false)?;
+            let (_,_,pixels)=self.readback()?;
+            let s=deformed[0];
+            let x=((s.x+s.w*0.5)*dpr) as usize;
+            let y=((s.y+s.h*0.5)*dpr) as usize;
+            let alpha=pixels[(y*w as usize+x)*4+3];
+            entry_samples.push((ms,alpha));
+        }
+        if entry_samples.iter().any(|&(ms,alpha)|ms>=48.0 && alpha==0) {
+            return Err(Error::new(E_FAIL,"material da entrada ausente"));
+        }
         if cached != fresh {
             return Err(Error::new(E_FAIL, "cache da cena mudou os pixels"));
         }
@@ -1108,6 +1125,7 @@ impl Native {
         clip: f32,
         dark: bool,
         amount: f32,
+        ink: impl FnOnce(&ID2D1DeviceContext),
     ) -> bool {
         use comum::windows::Win32::Graphics::Gdi::*;
         use comum::windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -1285,7 +1303,9 @@ impl Native {
                 comum::col(0.0, 0.0, 0.0, 0.0),
             );
         }
-        if updated || changed {
+        // Vidro e texto são publicados no mesmo EndDraw. A superfície do
+        // material não acompanha a swap chain de entrada em commits separados.
+        {
             let _trace = Trace::new("publicar");
             let Ok(bitmap) = renderer.bitmap() else {
                 return false;
@@ -1302,6 +1322,16 @@ impl Native {
                     None,
                     None,
                 );
+            }
+            unsafe {
+                let mut original=comum::mat::ident();
+                dc.GetTransform(&mut original);
+                let mut transform=original;
+                transform.M31+=dx;
+                transform.M32+=dy;
+                dc.SetTransform(&transform);
+                ink(&dc);
+                dc.SetTransform(&original);
             }
             crate::backdrop::content_end(back);
             crate::backdrop::lumen_latency_end(generation,latency_started);

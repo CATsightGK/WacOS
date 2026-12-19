@@ -1967,9 +1967,8 @@ fn motion() -> anim::Panel {
     let now = paint_clock_now();
     // fechar no meio da abertura sai de onde estava, sem voltar a opaco
     if liquid::golden() && c().closing && !anim::reduce_motion() {
-        let phase=anim::control_exit(now-c().close_at);
-        let start=anim::control_entry(c().close_at-c().open_at);
-        anim::Panel{fade:phase.ink*start.ink,scale:1.0,done:phase.done}
+        let phase=anim::control_exit_from(now-c().close_at,c().close_at-c().open_at);
+        anim::Panel{fade:phase.ink,scale:1.0,done:phase.done}
     } else if liquid::golden() && c().open && !anim::reduce_motion() {
         let entry=anim::control_entry(opening_elapsed());
         anim::Panel{fade:entry.ink,scale:1.0,done:entry.done}
@@ -2769,8 +2768,10 @@ fn pega_detail() {
 }
 fn open_detail(kind: Det, from: RectF) {
     let cs = c();
+    let origin=if cs.detail.is_some(){detail_animation().0}
+        else{detail_source(kind,from,&layout_cc().0)};
     cs.detail = Some(kind);
-    cs.detail_from = detail_source(kind,from,&layout_cc().0);
+    cs.detail_from = origin;
     if kind == Det::Som {
         cs.det_outs = OUTPUT_CACHE.lock().unwrap().items.clone();
         request_outputs();
@@ -2827,12 +2828,10 @@ fn material_motion()->anim::ControlExit {
     let cs=c();
     if !liquid::golden() || anim::reduce_motion() || cs.foto.is_some(){return anim::ControlExit::default();}
     if cs.closing {
-        let mut phase=anim::control_exit(paint_clock_now()-cs.close_at);
-        let start=anim::control_entry(cs.close_at-cs.open_at);
-        phase.face*=start.glass;phase.rim*=start.glass;phase.ink*=start.ink;phase
+        anim::control_exit_from(paint_clock_now()-cs.close_at,cs.close_at-cs.open_at)
     } else if cs.open {
         let entry=anim::control_entry(opening_elapsed());
-        anim::ControlExit{face:entry.glass,rim:entry.glass,ink:entry.ink,zone:entry.zone,..Default::default()}
+        anim::ControlExit{face:entry.glass,rim:entry.glass,ink:entry.ink,zone:entry.zone,optical:entry.glass,coating:entry.glass,dissolve:1.0-entry.glass,..Default::default()}
     } else {anim::ControlExit::default()}
 }
 fn control_pose(r:RectF,entry:anim::ControlEntry,closing:bool,stretch:f32)->(f32,f32,f32,f32) {
@@ -2859,7 +2858,7 @@ fn motion_rect(r:RectF)->RectF {
     rf(cx+(r.left-cx)*sx,cy+(r.top-cy)*sy+dy,cx+(r.right-cx)*sx,cy+(r.bottom-cy)*sy+dy)
 }
 // Duração comum a Wi-Fi, Bluetooth, Foco, Tela e Som.
-const DETAIL_OPEN_MS:f64=250.0;
+const DETAIL_OPEN_MS:f64=320.0;
 fn detail_active()->bool {
     let cs=c();
     cs.detail.is_some() && !anim::reduce_motion() && cs.foto.is_none()
@@ -2873,7 +2872,7 @@ fn detail_source(kind:Det,fallback:RectF,slots:&[Slot])->RectF {
 // Todas as arestas compartilham a mesma fase: a posição/altura não terminam
 // antes da largura nos módulos que partem das linhas de baixo da grade.
 fn detail_pose(from:RectF,to:RectF,elapsed:f64,still:bool)->(RectF,f32) {
-    let e=if still {1.0}else{anim::ease_out((elapsed/DETAIL_OPEN_MS).clamp(0.0,1.0) as f32)};
+    let e=if still {1.0}else{if elapsed>=DETAIL_OPEN_MS {1.0}else{anim::control_spring(elapsed,34.0)}};
     (rf(from.left+(to.left-from.left)*e,from.top+(to.top-from.top)*e,
         from.right+(to.right-from.right)*e,from.bottom+(to.bottom-from.bottom)*e),e)
 }
@@ -2942,7 +2941,8 @@ fn paint_tahoe() {
         let amount=backdrop::current().tint_k;
         if cs.foto.is_none() && cs.glass && (cs.open || cs.closing) {
             cs.electron.set_motion(material_motion());
-            optical=cs.electron.paint(cs.back,cs.wnd,WM_CC_UPDATE,wpx,hpx,k,&surfaces,group,0.0,ui::dark(),amount);
+            optical=cs.electron.paint(cs.back,cs.wnd,WM_CC_UPDATE,wpx,hpx,k,&surfaces,group,0.0,ui::dark(),amount,
+                |dc|unsafe{paint_tahoe_on(dc,k,w_,mo.fade,&mut pieces,true)});
         }
         cs.electron_surfaces=surfaces;
     } else if cs.electron.active() { cs.electron.clear(cs.back); }
@@ -2953,9 +2953,10 @@ fn paint_tahoe() {
         let group=crate::central_electron_scene::Rect{x:T_M,y:T_M,width:T_W-2.0*T_M,height:h_-2.0*T_M};
         optical=crate::central_electron_native::photo(&dc,origin,k,&cs.electron_surfaces,group,ui::dark(),backdrop::current().tint_k);
     }
-    unsafe {
+    let embedded=cs.foto.is_none() && optical && cs.electron.active();
+    if !embedded {unsafe {
         paint_tahoe_on(&dc, k, w_, mo.fade, &mut pieces, optical);
-    }
+    }}
     ui::gpu_end(&mut cs.s);
     if INTERACTIVE_TEST.load(Ordering::Relaxed) {
         static FRAMES: AtomicU32=AtomicU32::new(0);
@@ -2971,7 +2972,7 @@ fn paint_tahoe() {
     tglass_end(mo.fade, !real && !liquid::golden());
     veil_opacity(mo.fade);
     let (cx, cy) = (wpx as f32 * 0.80, 0.0);
-    set_ink_visible(!cs.transition.preparing);
+    set_ink_visible(!cs.transition.preparing && !embedded);
     ui::gpu_scale(&cs.s, mo.scale, cx, cy);
     if cs.glass {
         if !optical && (real || liquid::golden()) {
