@@ -8,7 +8,7 @@ use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::UI::Accessibility::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{bloqueio, ilha, shell};
+use crate::{bloqueio, ilha, menubar, shell};
 
 pub fn running() -> bool {
     unsafe { FindWindowW(w!("MyDockAPP"), None).is_ok() }
@@ -41,7 +41,10 @@ pub fn launchpad_on(mon: HMONITOR) -> Option<HWND> {
 }
 
 unsafe extern "system" fn launchpad_changed(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
-    if obj == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 && shell::class_name(h) == "MyDockLaunchpad" {
+    if obj == OBJID_WINDOW.0 && child == CHILDID_SELF as i32
+        && (shell::class_name(h) == "MyDockLaunchpad" || menubar::tracks_launchpad(h))
+    {
+        menubar::sync_launchpad();
         ilha::set_fullscreen(bloqueio::active());
     }
 }
@@ -49,5 +52,6 @@ unsafe extern "system" fn launchpad_changed(_: HWINEVENTHOOK, _: u32, h: HWND, o
 pub fn start() {
     unsafe {
         SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None, Some(launchpad_changed), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(launchpad_changed), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
 }

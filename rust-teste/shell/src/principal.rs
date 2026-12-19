@@ -2015,7 +2015,8 @@ pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
             }
         }
         let c = shell::class_name(fg);
-        if mesa::is_desk_class(&c) || c == "Shell_TrayWnd" {
+        // O Launchpad do MyDockFinder cobre a barra pela ordem Z, sem a esconder como um jogo.
+        if mesa::is_desk_class(&c) || c == "Shell_TrayWnd" || c == "MyDockLaunchpad" {
             return false;
         }
         // PR #355: janela escondida (outra Mesa) ou "ampliada" pela nossa barra não é tela cheia; conta a área de

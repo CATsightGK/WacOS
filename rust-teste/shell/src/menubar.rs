@@ -152,6 +152,7 @@ struct Hit {
 struct BarState {
     s: ui::Surface,
     hits: Vec<Hit>,
+    launchpad: HWND,
 }
 /// o estado (globais g_* do C++), só da thread da interface
 struct St {
@@ -4049,6 +4050,20 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             }
             return LRESULT(0);
         }
+        WM_WINDOWPOSCHANGING => {
+            let pos = &mut *(l.0 as *mut WINDOWPOS);
+            if !pos.flags.contains(SWP_NOZORDER) && pos.hwndInsertAfter != HWND_BOTTOM && pos.hwndInsertAfter != HWND_NOTOPMOST {
+                let mon = if pos.flags.contains(SWP_NOMOVE) {
+                    MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+                } else {
+                    MonitorFromPoint(POINT { x: pos.x, y: pos.y }, MONITOR_DEFAULTTONEAREST)
+                };
+                if let Some(launchpad) = crate::mydockfinder::launchpad_on(mon) {
+                    // Continua visível e pintando, inclusive durante a animação do Launchpad.
+                    pos.hwndInsertAfter = launchpad;
+                }
+            }
+        }
         WM_WINDOWPOSCHANGED => sync_vidro(h),
         WM_DESTROY => drop_vidro(h),
         WM_VAO_QUADRO => {
@@ -4289,6 +4304,139 @@ fn todas() -> Vec<HWND> {
     all.extend(s().extras.iter().copied());
     all
 }
+fn below_window(window: HWND, anchor: HWND) -> bool {
+    unsafe {
+        let mut prev = GetWindow(window, GW_HWNDPREV).unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        while !prev.0.is_null() && seen.insert(prev.0) {
+            if prev == anchor {
+                return true;
+            }
+            prev = GetWindow(prev, GW_HWNDPREV).unwrap_or_default();
+        }
+    }
+    false
+}
+/// Só muda a ordem Z: não toca na visibilidade, nos timers nem na superfície da barra.
+pub fn sync_launchpad() {
+    unsafe {
+        for bar in todas() {
+            if bar.0.is_null() {
+                continue;
+            }
+            let launchpad = crate::mydockfinder::launchpad_on(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST)).unwrap_or_default();
+            let old = s().state.get(&(bar.0 as isize)).map(|b| b.launchpad).unwrap_or_default();
+            if old != launchpad || (!launchpad.0.is_null() && !below_window(bar, launchpad)) {
+                let after = if launchpad.0.is_null() { HWND_TOPMOST } else { launchpad };
+                if SetWindowPos(bar, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).is_ok() {
+                    s().state.entry(bar.0 as isize).or_default().launchpad = launchpad;
+                }
+            }
+        }
+    }
+}
+pub fn tracks_launchpad(window: HWND) -> bool {
+    !window.0.is_null() && s().state.values().any(|b| b.launchpad == window)
+}
+
+#[cfg(test)]
+mod testes_launchpad {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static HIDES: AtomicUsize = AtomicUsize::new(0);
+    static PAINTS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        match m {
+            WM_WINDOWPOSCHANGING => return bar_proc(h, m, w, l),
+            WM_SHOWWINDOW if w.0 == 0 => { HIDES.fetch_add(1, Ordering::Relaxed); }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                BeginPaint(h, &mut ps);
+                let _ = EndPaint(h, &ps);
+                PAINTS.fetch_add(1, Ordering::Relaxed);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(h, m, w, l)
+    }
+
+    unsafe extern "system" fn launchpad_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+
+    struct Windows(Vec<HWND>);
+    impl Drop for Windows {
+        fn drop(&mut self) {
+            for &h in self.0.iter().rev() {
+                unsafe { let _ = DestroyWindow(h); }
+            }
+            *ST.get() = None;
+        }
+    }
+
+    #[test]
+    fn launchpad_covers_a_visible_painting_bar_without_fullscreen_hide() {
+        unsafe {
+            let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            assert!(GetMonitorInfoW(mon, &mut mi).as_bool());
+            let r = mi.rcMonitor;
+            let mut windows = Windows(Vec::new());
+            let classes: [(PCWSTR, WNDPROC); 2] = [(w!("WacOSLaunchpadBarTest"), Some(proc)), (w!("MyDockLaunchpad"), Some(launchpad_proc))];
+            for (class, callback) in classes {
+                let c = WNDCLASSW { lpfnWndProc: callback, lpszClassName: class, ..Default::default() };
+                assert_ne!(RegisterClassW(&c), 0);
+                let h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                    class, w!(""), WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, None, None).unwrap();
+                windows.0.push(h);
+                SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            }
+            let (bar, launchpad) = (windows.0[0], windows.0[1]);
+            s().bar = bar;
+            let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(launchpad, SW_SHOWNOACTIVATE);
+            assert!(!crate::principal::is_fullscreen(launchpad));
+            let hides = HIDES.load(Ordering::Relaxed);
+            set_fullscreen(crate::principal::is_fullscreen(launchpad), mon, launchpad);
+            assert!(IsWindowVisible(bar).as_bool());
+            assert!(below_window(bar, launchpad));
+
+            // Os caminhos que sobem a barra não podem atravessar o Launchpad.
+            SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            assert!(below_window(bar, launchpad));
+            let paints = PAINTS.load(Ordering::Relaxed);
+            assert!(RedrawWindow(bar, None, None, RDW_INVALIDATE | RDW_UPDATENOW).as_bool());
+            assert!(PAINTS.load(Ordering::Relaxed) > paints);
+            assert_eq!(HIDES.load(Ordering::Relaxed), hides);
+
+            // Hide/show e destruição restauram a ordem sem esconder a barra.
+            let _ = ShowWindow(launchpad, SW_HIDE);
+            sync_launchpad();
+            assert!(!tracks_launchpad(launchpad));
+            assert!(IsWindowVisible(bar).as_bool());
+            let _ = ShowWindow(launchpad, SW_SHOWNOACTIVATE);
+            sync_launchpad();
+            assert!(below_window(bar, launchpad));
+            let _ = ShowWindow(bar, SW_HIDE);
+            sync_launchpad();
+            assert!(!IsWindowVisible(bar).as_bool()); // respeita a ocultação escolhida pelo usuário
+            let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
+            let hides = HIDES.load(Ordering::Relaxed);
+            DestroyWindow(launchpad).unwrap();
+            windows.0.pop();
+            assert!(tracks_launchpad(launchpad));
+            sync_launchpad();
+            assert!(!tracks_launchpad(launchpad));
+            assert!(IsWindowVisible(bar).as_bool());
+            assert_ne!(GetWindowLongW(bar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0);
+            assert_eq!(HIDES.load(Ordering::Relaxed), hides);
+        }
+    }
+}
+
 pub fn set_overview(mon: HMONITOR) {
     let old = std::mem::replace(&mut s().overview_mon, mon);
     if old == mon {
@@ -4433,6 +4581,7 @@ pub fn set_fullscreen(on: bool, mon: HMONITOR, janela: HWND) {
         }
         shell::devolve_alheias(&alheias);
     }
+    sync_launchpad();
 }
 pub fn height() -> i32 {
     if !s().bar.0.is_null() {
