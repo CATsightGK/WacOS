@@ -2490,6 +2490,7 @@ fn finish_reload() {
         ajustes_mudaram();
     } else {
         backdrop::reload();
+        central::ajustes_mudaram();
         anim::REDUCE_MOTION.store(shell::setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
     }
 }
@@ -2524,6 +2525,7 @@ fn ajustes_mudaram() {
     refresh_keyboard_flags(shell::so_dock());
     janelas::sincronizar_zen();
     backdrop::reload();
+    central::ajustes_mudaram();
     anim::REDUCE_MOTION.store(shell::setting("reduzir_movimento", "0") == "1" || liquid::system1_ajuste(), Ordering::Relaxed); // System 1: sem animação
     anim::WORKSPACE_ANIMS.store(shell::setting("animar_espacos", "1").trim() != "0", Ordering::Relaxed);
     ilha::reload();

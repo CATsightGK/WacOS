@@ -92,6 +92,15 @@ scene is unavailable in Golden Gate, the modules fall back to rust-glass in its 
 tone, because the skin's text is always white. The Edit Controls pill follows its
 translated label (`edit_pill`, used by both glass and ink) and is hidden while editing.
 
+The glass follows the Liquid Glass slider in Settings > Appearance (`vidro_tinta`).
+`glass_strength` turns it into two values: the left half removes the grey coating and
+sharpens the image behind the glass, the right half fades in a solid grey. The middle
+(0.5) is the original material. The HLSL repeats the same equations, so change both.
+The solid grey is dark in light mode too, because the labels are always white.
+
+The symbols are WacOS's own, at the same sizes as the stock panel. No icon artwork is
+built into the skin.
+
 ## Verification
 
 Run `cargo test --manifest-path rust-teste/Cargo.toml -p wacos-shell` with the

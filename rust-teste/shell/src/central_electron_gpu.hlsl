@@ -180,12 +180,16 @@ float4 shade(Surface s,float2 stats,float2 p,float3 geometry,float density) {
     float3 diffused=ray(s,p,n,depth)*.375;float spread=.6*(1-smoothRange(7.2,14.4,depth));
     if(spread>.001){[unroll]for(int j=-2;j<=2;j++){if(j==0)continue;float offset=min(j*spread,depth);diffused+=ray(s,p+n*offset,n,max(depth-offset,0))*(abs(j)==1?.25:.0625);}}
     else diffused=ray(s,p,n,depth);
-    float response=luminance(diffused),amount=saturate(tuning.y),dark=tuning.x;
+    // Liquid Glass dos Ajustes: as contas de glass_strength/veil do oráculo Rust; no meio do controle as duas são zero
+    float amount=saturate(tuning.y),dark=tuning.x,clearness=max(1-2*amount,0),solid=.88*max(2*amount-1,0);
+    [branch]if(clearness>0)diffused=lerp(diffused,sceneAt(bentAt(s,p,n,depth)),.85*clearness*smoothRange(0,14.4,depth));
+    float response=luminance(diffused);
     float dimming=smoothRange(.70,.99,response)*(.10+.08*amount+.02*dark);
     float lift=(1-smoothRange(.08,.20,response))*lerp(.025+.060*amount,.018+.047*amount,dark);
     dimming*=motion.x;lift*=motion.x;
     float3 c=lerp(diffused*(1-dimming),1,lift);float lum=luminance(c),coating=.34*motion.y/(1+max(stats.y-.30,0)*4);
-    c=saturate(lerp(lum,.315,coating)+(c-lum)*lerp(1,1.2,motion.x));
+    coating*=1-clearness*(1-.7*smoothRange(.45,.80,lum));
+    c=lerp(saturate(lerp(lum,.315,coating)+(c-lum)*lerp(1,1.2,motion.x)),lerp(.34,.17,dark),solid*motion.y);
     float3 transmission=c;
     bool pill=s.rect.z>s.rect.w*1.6,wide=pill&&s.rect.z>s.rect.w*3;
     float strength=lerp(.26,.46,smoothRange(.3,.6,stats.x));strength=lerp(.14,strength,absolute(n.y));

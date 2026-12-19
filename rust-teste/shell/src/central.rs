@@ -1720,8 +1720,28 @@ unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, s: &str, r: R
     br.SetColor(&cl);
     dc.DrawText(&w(s), tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
 }
+/// Meio quadro de um desenho da pasta local (WACOS_CC_SYMBOLS_DIR) num botão redondo (`grande`: o de 64 pt; senão, o
+/// círculo de 36 da cápsula). Esses desenhos trazem uma margem no viewBox; os símbolos do WacOS não passam por aqui.
+fn local_symbol_half(grande: bool, name: &str) -> f32 {
+    match name {
+        "proprio.organizador" | "rectangle.on.rectangle" if grande => 15.0,
+        _ if grande => T_CAP / 2.0 * 0.42,
+        "wifi" => 11.2,
+        "moon.fill" => 10.1,
+        _ => 12.0,
+    }
+}
+/// O quadro de um símbolo da refração fora dos botões redondos: `local` para um desenho da pasta local; senão, as
+/// medidas da Central sem a refração, no mesmo centro.
+fn symbol_box(name: &str, local: RectF, w: f32, h: f32) -> RectF {
+    if crate::central_electron_skin::has_local_icon(name) {
+        return local;
+    }
+    let (cx, cy) = ((local.left + local.right) / 2.0, (local.top + local.bottom) / 2.0);
+    rf(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
+}
 pub(crate) unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, fb: u16, r: RectF, cl: Cor) {
-    // O skin Golden Gate usa as mesmas silhuetas do porte Electron; ações e hits ficam aqui.
+    // Com a refração, um desenho da pasta local (WACOS_CC_SYMBOLS_DIR) entra no lugar do símbolo do WacOS.
     if skin_on() && crate::central_electron_skin::draw_icon(dc, name, r, cl) {
         return;
     }
@@ -3378,22 +3398,19 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         // ficam mais largos. Medido nas capturas do macOS 26/27: no botão de 64 o Modo Escuro tem 22 pt e o
         // Organizador e o Espelhamento 28 × 20–22 (antes tudo cabia num quadrado de 27); no círculo de 36 das
         // cápsulas o Wi-Fi tem 19 de largura e o Bluetooth 20 de altura (era um quadrado de 18)
-        let (sw, sh) = if golden {
-            // os contornos próprios do Golden Gate já trazem a folga de cada símbolo
-            let s = match sy {
-                "squares.leading.rectangle" | "rectangle.on.rectangle" if r > 24.0 => 15.0,
-                _ if r > 24.0 => r * 0.42,
-                "wifi" => 11.2,
-                "moon.fill" => 10.75,
-                _ => 12.0,
-            };
-            (s, s)
-        } else if r > 24.0 {
-            (14.0, 11.0)
-        } else {
-            (10.0, 10.0)
-        };
-        sym(dc, &br, sy, fb, rf(cc.x - sw, cc.y - sh, cc.x + sw, cc.y + sh), if on { on_color } else { wt() });
+        let tinta = if on { on_color } else { wt() };
+        let quadro = |w: f32, h: f32| rf(cc.x - w, cc.y - h, cc.x + w, cc.y + h);
+        if golden {
+            // a pasta local pode ter um desenho só para o Modo Escuro ligado
+            let aceso = "circle.lefthalf.filled.active";
+            let nome = if on && sy == "circle.lefthalf.filled" && crate::central_electron_skin::has_local_icon(aceso) { aceso } else { sy };
+            let s = local_symbol_half(r > 24.0, sy);
+            if crate::central_electron_skin::draw_icon(dc, nome, quadro(s, s), tinta) {
+                return;
+            }
+        }
+        let (w, h) = if r > 24.0 { (14.0, 11.0) } else { (10.0, 10.0) };
+        sym_peso(dc, &br, sy, fb, quadro(w, h), tinta, 0.0);
     };
     let hit = |id: HitId, r: RectF, arg: i32| c().hits.push(Hit { id, r, arg });
     let wifi_sub = if st.radio[0] == 0 {
@@ -3423,8 +3440,8 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 dc.FillEllipse(&ell(cc, 18.0, 18.0), &br);
             }
             let icon = match sy {
-                "proprio.bluetooth" if !on => "bluetooth.slash",
-                "dot.radiowaves.left.and.right" if !on => "airdrop.slash",
+                "proprio.bluetooth" if !on && crate::central_electron_skin::has_local_icon("bluetooth.slash") => "bluetooth.slash",
+                "proprio.airdrop" if !on && crate::central_electron_skin::has_local_icon("airdrop.slash") => "airdrop.slash",
                 _ => sy,
             };
             circle_btn(cc, 18.0, on, icon, fb, on_color);
@@ -3498,8 +3515,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         piece(rf(cc.x - cr, cc.y - cr, cc.x + cr, cc.y + cr), cr, pieces);
         let disk_radius=if on && !golden {cr-1.0} else {cr};
         let ink=if golden && sy=="circle.lefthalf.filled" && on {col(0.0,0.0,0.0,1.0)} else {on_color};
-        let glyph=if golden && sy=="circle.lefthalf.filled" && on {"circle.lefthalf.filled.active"} else {sy};
-        circle_btn(cc, disk_radius, on, glyph, fb, ink);
+        circle_btn(cc, disk_radius, on, sy, fb, ink);
         hit(id, rf(cc.x - cr, cc.y - cr, cc.x + cr, cc.y + cr), arg);
     };
     let now_playing = |med: RectF, pieces: &mut Vec<backdrop::Piece>| {
@@ -3528,9 +3544,20 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 row_feedback(dc, &br, *b, false);
             }
             let (skip, play) = if st.has_media { (wt(), wt()) } else { (col(1.0, 1.0, 1.0, 0.44), col(1.0, 1.0, 1.0, 0.62)) };
-            sym(dc, &br, "backward.fill", 0xE892, content.previous, skip);
-            sym(dc, &br, if st.playing { "pause.fill" } else { "play.fill" }, 0xE768, content.play, play);
-            sym(dc, &br, "forward.fill", 0xE893, content.next, skip);
+            let voltar = symbol_box("backward.fill", content.previous, 22.0, 12.0);
+            if crate::central_electron_skin::has_local_icon("backward.fill") {
+                sym(dc, &br, "backward.fill", 0xE892, voltar, skip);
+            } else {
+                // o WacOS não tem "backward.fill": o ▶▶ espelhado, como na Central sem a refração
+                let mut old = Matrix3x2::default();
+                dc.GetTransform(&mut old);
+                dc.SetTransform(&comum::util::mat::mul(&comum::util::mat::scale(-1.0, 1.0, (voltar.left + voltar.right) / 2.0, (voltar.top + voltar.bottom) / 2.0), &old));
+                sym(dc, &br, "forward.fill", 0xE893, voltar, skip);
+                dc.SetTransform(&old);
+            }
+            let (toca, tw, th) = if st.playing { ("pause.fill", 14.0, 16.0) } else { ("play.fill", 16.0, 19.0) };
+            sym(dc, &br, toca, 0xE768, symbol_box(toca, content.play, tw, th), play);
+            sym(dc, &br, "forward.fill", 0xE893, symbol_box("forward.fill", content.next, 22.0, 12.0), skip);
             for (id, b) in buttons {
                 hit(id, b, -1);
             }
@@ -3606,8 +3633,12 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         hit(head, rf(r.left, r.top, r.right - if output { 50.0 } else { 0.0 }, r.top + 28.0), -1);
         let cy = r.top + 42.0;
         let tr_ = if golden {
-            sym(dc, &br, if output { sl } else { "brightness" }, fl, metrics.low_icon, wt());
-            sym(dc, &br, if output { sr } else { "brightnessHigh" }, fr, metrics.high_icon, wt());
+            let local = |nome: &'static str| !output && crate::central_electron_skin::has_local_icon(nome);
+            let baixo = if local("brightness") { "brightness" } else { sl };
+            let alto = if local("brightnessHigh") { "brightnessHigh" } else { sr };
+            let ((bw, bh), (aw, ah)) = if output { ((10.0, 14.0), (21.0, 16.0)) } else { ((16.0, 16.0), (17.0, 17.0)) };
+            sym(dc, &br, baixo, fl, symbol_box(baixo, metrics.low_icon, bw, bh), wt());
+            sym(dc, &br, alto, fr, symbol_box(alto, metrics.high_icon, aw, ah), wt());
             metrics.track
         } else if output {
             sym(dc, &br, sl, fl, rf(r.left + 16.0, cy - 7.0, r.left + 26.0, cy + 7.0), wt());
@@ -3675,7 +3706,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 let oc = pt((metrics.output.left + metrics.output.right) * 0.5, cy);
                 br.SetColor(&col(1.0, 1.0, 1.0, 0.20));
                 dc.FillEllipse(&ell(oc, 13.0, 13.0), &br);
-                sym(dc, &br, "airplay.audio", 0xE7F5, rf(oc.x - 7.5, oc.y - 7.5, oc.x + 7.5, oc.y + 7.5), wt());
+                sym(dc, &br, "airplay.audio", 0xE7F5, symbol_box("airplay.audio", rf(oc.x - 7.5, oc.y - 7.5, oc.x + 7.5, oc.y + 7.5), 14.0, 14.0), wt());
                 hit(HitId::Output, rf(oc.x - 16.0, oc.y - 16.0, oc.x + 16.0, oc.y + 16.0), -1);
             } else {
                 // círculo de 26 pt com 25 % de branco nos dois modos (macOS 26 escuro e 27 claro); símbolo de 14
@@ -5494,6 +5525,12 @@ pub fn test_interactive(frosted: bool) -> i32 {
         result
     }
 }
+/// Os ajustes mudaram: com a Central aberta, o material próprio é refeito na hora (a força do vidro, por exemplo).
+pub fn ajustes_mudaram() {
+    if c().open && skin_on() {
+        paint();
+    }
+}
 pub fn is_open() -> bool {
     c().open
 }
@@ -6018,6 +6055,17 @@ pub fn fantasma_esconde() {
 #[cfg(test)]
 mod testes_brilho {
     use super::*;
+    #[test]
+    fn symbols_keep_the_stock_size_without_a_local_folder() {
+        if std::env::var_os("WACOS_CC_SYMBOLS_DIR").is_some() {
+            return;
+        }
+        let r = symbol_box("speaker.fill", rf(10.0, 10.0, 25.0, 25.0), 10.0, 14.0);
+        assert_eq!((r.left, r.top, r.right, r.bottom), (12.5, 10.5, 22.5, 24.5));
+        // os desenhos da pasta local têm margem, então o quadro deles é maior que o dos símbolos do WacOS
+        assert!(local_symbol_half(true, "circle.lefthalf.filled") > 11.0);
+        assert!(local_symbol_half(false, "wifi") > 10.0);
+    }
     #[test]
     fn reading_the_state_does_not_use_up_the_new_artwork() {
         // golden_surfaces lê o estado antes da pintura: a capa nova tem de continuar esperando o refresh_art

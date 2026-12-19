@@ -44,6 +44,17 @@ impl Default for Options {
     }
 }
 
+/// O controle "Liquid Glass" dos Ajustes (vidro_tinta): 0 = transparente, 1 = opaco. No meio os dois valores são zero e
+/// o material é o desenho original. Devolve (transparência, véu); as mesmas contas estão no HLSL.
+pub(crate) fn glass_strength(amount: f32) -> (f32, f32) {
+    let amount = if amount.is_finite() { sat(amount) } else { 0.5 };
+    ((1.0 - 2.0 * amount).max(0.0), 0.88 * (2.0 * amount - 1.0).max(0.0))
+}
+/// A cor do véu. O texto da Central é branco nos dois modos, então o véu claro também é um cinza escuro o bastante.
+fn veil(dark: f32) -> f32 {
+    mix(0.34, 0.17, dark)
+}
+
 type Rgb = [f32; 3];
 #[inline]
 fn sat(x: f32) -> f32 {
@@ -699,6 +710,16 @@ impl<'a> Material<'a> {
         } else {
             diffused = self.ray(x, y, n, depth)
         }
+        let (clear, solid) = glass_strength(self.options.amount);
+        if clear > 0.0 {
+            // menos difusão no miolo; a borda, onde a lente comprime a imagem, continua suave
+            let sag = curved_sag(depth);
+            let sharp = self.sample(x - nx * sag, y - ny * sag);
+            let k = 0.85 * clear * smooth(0.0, 14.4, depth);
+            for i in 0..3 {
+                diffused[i] = mix(diffused[i], sharp[i], k)
+            }
+        }
         let response = luma(diffused);
         let dark = if self.options.dark { 1.0 } else { 0.0 };
         let amount = sat(self.options.amount);
@@ -710,9 +731,11 @@ impl<'a> Material<'a> {
         // A referência Golden Gate comprime mais a luminância dos fundos claros;
         // o véu continua neutro e cede à cromaticidade, sem uma paleta por papel.
         let coating = 0.34 / (1.0 + (self.saturation - 0.30).max(0.0) * 4.0);
+        // transparente: sem a camada cinza, menos nos fundos claros, onde ela segura a leitura do texto branco
+        let coating = coating * (1.0 - clear * (1.0 - 0.7 * smooth(0.45, 0.80, luminance)));
         let light = mix(luminance, 0.315, coating);
         for k in 0..3 {
-            c[k] = sat(light + (c[k] - luminance) * 1.2)
+            c[k] = mix(sat(light + (c[k] - luminance) * 1.2), veil(dark), solid)
         }
         let pill = self.s.w > self.s.h * 1.6;
         let wide = pill && self.s.w > self.s.h * 3.0;
@@ -1089,6 +1112,47 @@ mod tests {
             assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3])
         }
         assert!(render(&[], 96, 80, &[s], 1.5).is_empty())
+    }
+    /// O miolo de um botão sobre listras verticais de 8 px, ou sobre uma cor só.
+    fn centre_pixels(amount: f32, dark: bool, a: u8, b: u8) -> Vec<u8> {
+        let (w, h) = (200usize, 120usize);
+        let scene: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let v = if (i % w) / 8 % 2 == 0 { a } else { b };
+                [v, v, v, 255]
+            })
+            .collect();
+        let s = Surface { x: 30.0, y: 20.0, w: 140.0, h: 80.0, kind: Kind::Media };
+        let prepared = prepare(w as u32, h as u32, &[s], 1.0);
+        let layers = render_prepared_with_options(&scene, w as u32, h as u32, &prepared, Options { dark, amount });
+        let l = &layers[0];
+        let y = (60 - l.y) as usize;
+        (80..120).map(|x| l.pixels[(y * l.width as usize + (x - l.x) as usize) * 4]).collect()
+    }
+    #[test]
+    fn liquid_glass_slider_goes_from_clear_to_opaque() {
+        // o meio do controle é o material original, sem nenhuma das duas contas
+        assert_eq!(glass_strength(0.5), (0.0, 0.0));
+        assert_eq!(glass_strength(f32::NAN), (0.0, 0.0));
+        assert_eq!(glass_strength(-3.0), (1.0, 0.0));
+        assert_eq!(glass_strength(9.0).0, 0.0);
+        for dark in [false, true] {
+            let contrast = |amount| {
+                let p = centre_pixels(amount, dark, 60, 200);
+                (*p.iter().max().unwrap() - *p.iter().min().unwrap()) as i32
+            };
+            let levels = [0.0, 0.25, 0.5, 0.75, 1.0].map(contrast);
+            assert!(levels.windows(2).all(|w| w[0] > w[1]), "dark={dark} {levels:?}");
+            assert!(levels[4] * 4 < levels[2], "dark={dark} {levels:?}");
+        }
+    }
+    #[test]
+    fn opaque_glass_keeps_white_text_readable_on_a_white_desktop() {
+        for dark in [false, true] {
+            let v = *centre_pixels(1.0, dark, 255, 255).iter().max().unwrap() as f32 / 255.0;
+            let linear = ((v + 0.055) / 1.055).powf(2.4);
+            assert!(1.05 / (linear + 0.05) >= 4.5, "dark={dark} {v}");
+        }
     }
     #[test]
     fn parallel_canvases_preserve_compositing_order_and_filter_invalid_entries() {
