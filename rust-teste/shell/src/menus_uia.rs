@@ -79,8 +79,13 @@ struct Agil(IUIAutomationElement);
 unsafe impl Send for Agil {}
 
 /// processos dos menus que não são nossos para trocar (páginas do Chromium/Firefox)
+/// e, desde o build-72, os do IME: a janela de candidatos do Microsoft Pinyin (TextInputHost.exe)
+/// também dispara UIA_MenuOpenedEventId e tem itens Button/MenuItem. Sem isso, digitar em chinês
+/// abria o menu do Mac a cada candidato e mandava a janela de candidatos para fora da tela.
 fn de_fora(exe: &str) -> bool {
-    ["chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe", "code.exe", "discord.exe", "slack.exe", "spotify.exe", "teams.exe", "ms-teams.exe", "msedgewebview2.exe"].contains(&exe)
+    ["chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe", "code.exe", "discord.exe", "slack.exe", "spotify.exe", "teams.exe", "ms-teams.exe", "msedgewebview2.exe",
+     // IME / candidatos / pesquisa do Windows: nunca são menus para trocar
+     "textinputhost.exe", "ctfmon.exe", "chsime.exe", "chtime.exe", "imskshim.exe", "searchhost.exe", "searchapp.exe", "sogouinput.exe", "sogoupy.exe", "qqpinyin.exe", "qqime.exe", "wubi.exe", "pinyinup.exe"].contains(&exe)
 }
 #[derive(Clone)]
 struct ItemLido {
@@ -192,6 +197,12 @@ fn para_ctx(v: &[ItemLido], prox: &mut i32, ids: &mut Vec<(i32, Agil, bool)>) ->
     out
 }
 unsafe fn trata(menu: &IUIAutomationElement) {
+    // O evento UIA_MenuOpenedEventId também chega de painéis que não são menus (a janela de
+    // candidatos do IME, flyouts de notificação, etc.). Só tratamos o que é de fato um Menu:
+    // assim um candidato do Microsoft Pinyin nunca é confundido com um menu do app.
+    if menu.CurrentControlType().unwrap_or_default() != UIA_MenuControlTypeId {
+        return;
+    }
     let pid = menu.CurrentProcessId().unwrap_or(0) as u32;
     if pid == 0 || pid == MEU_PID.load(Ordering::SeqCst) {
         return;
