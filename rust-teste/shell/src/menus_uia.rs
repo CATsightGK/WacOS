@@ -197,15 +197,24 @@ fn para_ctx(v: &[ItemLido], prox: &mut i32, ids: &mut Vec<(i32, Agil, bool)>) ->
     out
 }
 unsafe fn trata(menu: &IUIAutomationElement) {
-    // O evento UIA_MenuOpenedEventId também chega de painéis que não são menus (a janela de
-    // candidatos do IME, flyouts de notificação, etc.). Só tratamos o que é de fato um Menu:
-    // assim um candidato do Microsoft Pinyin nunca é confundido com um menu do app.
-    if menu.CurrentControlType().unwrap_or_default() != UIA_MenuControlTypeId {
-        return;
-    }
     let pid = menu.CurrentProcessId().unwrap_or(0) as u32;
     if pid == 0 || pid == MEU_PID.load(Ordering::SeqCst) {
         return;
+    }
+    // O evento UIA_MenuOpenedEventId também chega da janela de candidatos do IME (Microsoft Pinyin,
+    // TextInputHost.exe): os candidatos aparecem como itens Button/MenuItem e o popup era movido
+    // para fora da tela e substituído pelo menu do Mac, travando a digitação em chinês. O filtro de
+    // processo abaixo (de_fora) cobre isso; aqui também descartamos pela classe da janela, para o
+    // caso de um IME que rode dentro de outro processo.
+    let hwnd = menu.CurrentNativeWindowHandle().unwrap_or_default();
+    if !hwnd.0.is_null() {
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut cls);
+        let nome = String::from_utf16_lossy(&cls[..n.max(0) as usize]).to_ascii_lowercase();
+        // "TextInputHost" / "CandidateWindow" e as classes de candidato do Microsoft IME
+        if nome.contains("candidate") || nome.contains("ime") || nome == "textinputhost" {
+            return;
+        }
     }
     let fw = menu.CurrentFrameworkId().map(|b| b.to_string()).unwrap_or_default();
     // os #32768 (Win32) já são de menus.rs; Chromium e companhia ficam
