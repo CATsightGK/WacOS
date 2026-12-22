@@ -1355,6 +1355,9 @@ unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32,
     }
     let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
 }
+fn is_sibelius_exe(exe: &str) -> bool {
+    exe.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case("sibelius.exe"))
+}
 fn start_hooks() {
     let st = s();
     unsafe {
@@ -1405,6 +1408,11 @@ unsafe extern "system" fn on_menu(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _:
             let mut pid = 0u32;
             GetWindowThreadProcessId(h, Some(&mut pid));
             if pid == st.self_pid {
+                return;
+            }
+            // Sibelius owns its native menu loop and input routing.
+            if is_sibelius_exe(&crate::semwin::exe_do_pid(pid)) {
+                log!("menu: Sibelius native menu, skipping WacOS conversion");
                 return;
             }
             // tira o nativo da tela já, antes de perguntar qualquer coisa ao programa (o menu piscava no lugar dele)

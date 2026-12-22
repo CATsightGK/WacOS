@@ -80,7 +80,7 @@ unsafe impl Send for Agil {}
 
 /// processos dos menus que não são nossos para trocar (páginas do Chromium/Firefox)
 fn de_fora(exe: &str) -> bool {
-    ["chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe", "code.exe", "discord.exe", "slack.exe", "spotify.exe", "teams.exe", "ms-teams.exe", "msedgewebview2.exe"].contains(&exe)
+    ["chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe", "code.exe", "discord.exe", "slack.exe", "spotify.exe", "teams.exe", "ms-teams.exe", "msedgewebview2.exe", "sibelius.exe"].contains(&exe)
 }
 #[derive(Clone)]
 struct ItemLido {

@@ -2359,6 +2359,10 @@ pub fn controles_destaque() -> u32 {
     G_CTL_DESTAQUE.load(Ordering::SeqCst)
 }
 fn usa_menu_nativo(config: &str, exe: &str) -> bool {
+    // Sibelius handles menu capture and hit testing in its own native loop.
+    if exe.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case("sibelius.exe")) {
+        return true;
+    }
     let config = config.trim_start_matches('\u{feff}');
     !exe.is_empty() && config.lines().rev().find_map(|l| l.strip_prefix("native_menu_apps=")).is_some_and(|lista| {
         lista.trim_end_matches(' ').split('|').any(|nome| nome == exe)
