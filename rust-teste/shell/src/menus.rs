@@ -1344,6 +1344,13 @@ unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32,
     if obj != OBJID_WINDOW.0 || h.0.is_null() {
         return;
     }
+    // The create hook is global. Do not hide every #32768 menu while waiting
+    // for the menu-start event. Some applications open and hit-test their
+    // context menu in the same dispatch turn, so a premature alpha=0 leaves
+    // the native menu keyboard/mouse state oscillating and closes it.
+    if !should_hide_created_native_menu(!s().levels.is_empty()) {
+        return;
+    }
     let mut c = [0u16; 16];
     let n = GetClassNameW(h, &mut c);
     if String::from_utf16_lossy(&c[..n.max(0) as usize]) != "#32768" {
@@ -1355,6 +1362,8 @@ unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32,
     }
     let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
 }
+
+fn should_hide_created_native_menu(active: bool) -> bool { active }
 fn start_hooks() {
     let st = s();
     unsafe {
@@ -1369,6 +1378,16 @@ fn start_hooks() {
         if st.focus_hook.is_invalid() {
             st.focus_hook = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, None, Some(on_focus), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
+    }
+}
+
+#[cfg(test)]
+mod menu_stability_tests {
+    use super::*;
+    #[test]
+    fn create_hook_requires_an_active_shell_menu_session() {
+        assert!(!should_hide_created_native_menu(false));
+        assert!(should_hide_created_native_menu(true));
     }
 }
 fn stop_hooks() {
